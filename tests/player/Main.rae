@@ -158,7 +158,7 @@ func main() ret Int {
     log("SKIP: no VideoToolbox here")
     ret 0
   }
-  var audio: AudioEngine = audioStartOffline(sampleRate: sampleRate, channels: 2, blockFrames: 256)
+  var audio: AudioEngine = audioStartOffline(sampleRate: sampleRate, blockFrames: 256)
   var player: VideoPlayer = openVideoPlayer(
     path: "tests/media/counter709.mp4"
     table: defaultVideoBackends()

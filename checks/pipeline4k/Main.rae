@@ -81,7 +81,7 @@ func main() ret Int {
   }
   var issuer: IdIssuer = IdIssuer.create()
   if var resources: GpuResources = GpuResources.create(issuer: issuer, capacity: 1024) {
-    var audio: AudioEngine = audioStartOffline(sampleRate: 48000, channels: 2, blockFrames: 256)
+    var audio: AudioEngine = audioStartOffline(sampleRate: 48000, blockFrames: 256)
     var player: VideoPlayer = openVideoPlayer(path: path, table: defaultVideoBackends())
     var pipeline: FramePipeline = createFramePipeline(budgetBytes: budgetBytes)
     let source: Int = pipeline.addSource(path: path, table: defaultVideoBackends())

@@ -111,7 +111,7 @@ func measureFrames(resources: mod GpuResources, path: view String) ret Bool {
 }
 
 func playInRealTime(resources: mod GpuResources, path: view String) ret Bool {
-  var audio: AudioEngine = audioStartOffline(sampleRate: 48000, channels: 2, blockFrames: 256)
+  var audio: AudioEngine = audioStartOffline(sampleRate: 48000, blockFrames: 256)
   var player: VideoPlayer = openVideoPlayer(path: path, table: defaultVideoBackends())
   if player.error.length() > 0 {
     log("{path}: {player.error}")

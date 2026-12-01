@@ -129,10 +129,9 @@ func timeAt(this: view VideoPlayer, audio: view AudioEngine, hostNs: view Int) r
 
 func startSound(this: mod VideoPlayer, audio: mod AudioEngine, atSample: view Int) {
   if this.hasSound {
-    this.voice = audio.playStreamFromAt(
+    this.voice = audio.playStream(
       path: this.path
       bus: AudioBusKind.music
-      gainDecibels: 0.0
       skipFrames: this.anchorPosition
       atSample: atSample
     )
