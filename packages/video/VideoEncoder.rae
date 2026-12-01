@@ -444,9 +444,7 @@ func encodeTexture(
       recording: recording
       resources: resources
       source: this.packed
-      sourceOffset: 0
       destination: this.readback
-      destinationOffset: 0
       size: size
     )
     if let submission: SubmissionId = submit(resources: resources, recording: recording) {

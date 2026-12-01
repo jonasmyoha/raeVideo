@@ -406,31 +406,14 @@ func convertNow(this: view YuvPicture, resources: mod GpuResources) ret Bool {
   ret false
 }
 
-# An RGBA8 texture's bytes, rows packed (width x 4 each), read back from the
-# GPU (waited for): for tests
+# A texture's bytes, rows packed (width x texelBytes each: 4 for RGBA8, 8 for
+# rgba16float), read back from the GPU (waited for): for tests
 func readTexture(
   resources: mod GpuResources
   texture: view TextureId
   width: view Int
   height: view Int
-) ret List(UInt8) {
-  ret readTextureBytes(
-    resources: resources
-    texture: texture
-    width: width
-    height: height
-    texelBytes: 4
-  )
-}
-
-# A texture's bytes, rows packed (width x texelBytes each: 8 for rgba16float),
-# read back from the GPU (waited for)
-func readTextureBytes(
-  resources: mod GpuResources
-  texture: view TextureId
-  width: view Int
-  height: view Int
-  texelBytes: view Int
+  texelBytes: view Int = 4
 ) ret List(UInt8) {
   var pixels: List(UInt8) = List.create(UInt8, cap: width * height * texelBytes)
   let rowBytes: Int = (width * texelBytes + 255) / 256 * 256

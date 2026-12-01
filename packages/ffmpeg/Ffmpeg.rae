@@ -124,7 +124,7 @@ func ffmpegText(which: view Int) ret String {
   unsafe {
     length = rae_ffmpeg_text(which: which, into: bytes.data, capacity: 4096)
   }
-  ret fromBytes(bytes: bytes, start: 0, count: length)
+  ret fromBytes(bytes: bytes, count: length)
 }
 
 # The loaded FFmpeg's configure line (as its libavcodec reports it)

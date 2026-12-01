@@ -4,7 +4,7 @@
 #     var decoder: VideoDecoder = openVideoDecoder(track: track, tags: tags, table:
 #     defaultVideoBackends())
 #     var frame: VideoFrame = decoder.decodePacket(packet: packet)
-#     if frame.handle is not 0 { ... frame.copyPlane(plane: 0) ...; releaseFrame(frame: frame) }
+#     if frame.handle is not 0 { ... frame.copyPlane() ...; releaseFrame(frame: frame) }
 #     decoder.close()
 #
 # Frames come out in decode order, one per packet (both backends decode each
@@ -221,27 +221,13 @@ func openRegistered(track: view Mp4Track, backend: view VideoBackendRef) ret Int
 # A decoder for the track: the first backend of `table` for its codec that
 # opens. `tags` are the container's color tags (MediaReader.colorTagsOfTrack):
 # VideoToolbox is given them, and a frame whose stream has none takes them.
-# `error` says why when none opens.
+# `error` says why when none opens. Its frames are at `depth`, 8-bit unless
+# asked (VideoToolbox; a registered backend gives what it gives).
 func openVideoDecoder(
   track: view Mp4Track
   tags: view ColorTags
   table: view List(VideoBackendChoice)
-) ret VideoDecoder {
-  ret openVideoDecoderWithDepth(
-    track: track
-    tags: tags
-    table: table
-    depth: FrameDepth.eightBit
-  )
-}
-
-# The same, its frames at `depth` (VideoToolbox; a registered backend gives
-# what it gives)
-func openVideoDecoderWithDepth(
-  track: view Mp4Track
-  tags: view ColorTags
-  table: view List(VideoBackendChoice)
-  depth: view FrameDepth
+  depth: view FrameDepth = FrameDepth.eightBit
 ) ret VideoDecoder {
   var decoder: VideoDecoder = {
     backend: VideoBackend.none
@@ -606,7 +592,7 @@ func planeHeight(this: view VideoFrame, plane: view Int) ret Int {
 
 # A plane's bytes, its rows packed (width x bytes per pixel each): for the CPU
 # (tests, a thumbnail); drawing goes to the GPU without this copy
-func copyPlane(this: view VideoFrame, plane: view Int) ret List(UInt8) {
+func copyPlane(this: view VideoFrame, plane: view Int = 0) ret List(UInt8) {
   let rowBytes: Int = this.planeWidth(plane: plane) * this.planePixelBytes(plane: plane)
   let rows: Int = this.planeHeight(plane: plane)
   var bytes: List(UInt8) = List.create(UInt8, cap: max(a: 1, b: rowBytes * rows))

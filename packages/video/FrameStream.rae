@@ -40,16 +40,13 @@ type FrameStream {
   error: String
 }
 
-func openFrameStream(path: view String, table: view List(VideoBackendChoice)) ret FrameStream {
-  ret openFrameStreamWithDepth(path: path, table: table, depth: FrameDepth.eightBit)
-}
-
-# The same, its frames at `depth` (FrameDepth.source: 10-bit frames from a
-# 10-bit HEVC or ProRes 422 file, for video/LinearPicture)
-func openFrameStreamWithDepth(
+# The video track of the file at `path`, decoded by the first backend of
+# `table` that opens; its frames at `depth`: 8-bit, or FrameDepth.source for
+# 10-bit frames from a 10-bit HEVC or ProRes 422 file (video/LinearPicture)
+func openFrameStream(
   path: view String
   table: view List(VideoBackendChoice)
-  depth: view FrameDepth
+  depth: view FrameDepth = FrameDepth.eightBit
 ) ret FrameStream {
   var reader: MediaReader = openMediaReader(path: path)
   let trackIndex: Int = reader.videoTrackIndex()
@@ -60,7 +57,7 @@ func openFrameStreamWithDepth(
   var track: Mp4Track = reader.track(trackIndex: trackIndex)
   # a codec whose configuration is in a glbl box (FFV1) gets it from there
   track.codecConfig = reader.codecConfigOfTrack(trackIndex: trackIndex)
-  var decoder: VideoDecoder = openVideoDecoderWithDepth(
+  var decoder: VideoDecoder = openVideoDecoder(
     track: track
     tags: reader.colorTagsOfTrack(trackIndex: trackIndex)
     table: table

@@ -10,7 +10,7 @@
 # - the transfer to linear by the frame's tag (BT.709 / BT.2020, PQ, HLG, sRGB),
 #   into an rgba16float texture (linearCommon.wgsl says the units).
 #
-#     var stream: FrameStream = openFrameStreamWithDepth(path:, table:, depth: FrameDepth.source)
+#     var stream: FrameStream = openFrameStream(path:, table:, depth: FrameDepth.source)
 #     var frame: VideoFrame = stream.takeFrame(frameIndex: 0)
 #     if var linear: LinearPicture = createLinearPicture(resources:, width: frame.width,
 #     height: frame.height, layout: frame.layout, bitDepth: frame.bitDepth) {
@@ -314,7 +314,7 @@ func convertNow(this: view LinearPicture, resources: mod GpuResources) ret Bool 
 
 # The picture's half floats, read back (8 bytes a pixel, R G B A): for tests
 func readLinear(this: view LinearPicture, resources: mod GpuResources) ret List(UInt8) {
-  ret readTextureBytes(
+  ret readTexture(
     resources: resources
     texture: this.picture
     width: this.width

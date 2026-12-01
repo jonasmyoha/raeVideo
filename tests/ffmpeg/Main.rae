@@ -22,7 +22,7 @@ open webgpu/Context
 const file: String = "tests/media/counterDnxhr.mov"
 
 func readCounter(frame: view VideoFrame) ret Int {
-  let luma: List(UInt8) = frame.copyPlane(plane: 0)
+  let luma: List(UInt8) = frame.copyPlane()
   let row: Int = frame.height * 3 / 4 + frame.height / 16
   var value: Int = 0
   loop var bit: Int = 0, bit < 16, ++bit {

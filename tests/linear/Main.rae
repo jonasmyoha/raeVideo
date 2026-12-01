@@ -369,7 +369,7 @@ func checkFile(
   rampCodes: view Int
   rampFirst: view Int
 ) ret Bool {
-  var stream: FrameStream = openFrameStreamWithDepth(
+  var stream: FrameStream = openFrameStream(
     path: "tests/media/{name}"
     table: defaultVideoBackends()
     depth: FrameDepth.source
