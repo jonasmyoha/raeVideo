@@ -19,6 +19,11 @@
 # (recordShow with gpu/GpuTiming's timestampWrites): a frame is timed when no
 # timed frame or sample is still in flight (GpuTiming has one readback), the
 # sample read later without waiting.
+# And the allocations a refresh (Sys.allocationCount, every thread's: the
+# worker decodes meanwhile); a second argument writes where the playing
+# part's allocations come from (Sys.allocationSitesBegin) to that file:
+#
+#   ./rae run checks/pipeline4k/Main.rae -- build/media/counter4k.mp4 /tmp/sites.txt
 open Atomic
 open audio/Audio
 open gpu/DeviceFeatures
@@ -63,8 +68,25 @@ func summary(times: view List(Int)) ret String {
   )} ms, largest {milliseconds(nanoseconds: sorted.copyAtDefault(index: count - 1))} ms"
 }
 
+# "mean / most" of a list of counts, and their total
+func countSummary(counts: view List(Int)) ret String {
+  var total: Int = 0
+  var most: Int = 0
+  loop let count: Int in counts {
+    total += count
+    most = max(a: most, b: count)
+  }
+  ret "mean {total / max(a: 1, b: counts.length())}, most {most}, {total} in {counts.length()} refreshes"
+}
+
 func main() ret Int {
   var path: String = "build/media/counter4k60.mp4"
+  # a second argument: write where the playing part's allocations come from
+  # (Sys.allocationSitesBegin) to that file
+  var sitesPath: String = ""
+  if argCount() > 1 {
+    sitesPath = argAt(index: 1)
+  }
   if argCount() > 0 {
     path = argAt(index: 0)
   }
@@ -116,6 +138,11 @@ func main() ret Int {
       var sample: List(Int) = {}
       var gpuTimes: List(Int) = {}
       var workTimes: List(Int) = {}
+      # allocations a refresh (every thread's: the worker decodes meanwhile)
+      var allocations: List(Int) = {}
+      if sitesPath.length() > 0 {
+        let keeping: Bool = allocationSitesBegin(every: 1)
+      }
       var aheadLeast: Int = 1000
       # frame 0 shown paused, then play
       let first: Bool = player.refreshFromPipeline(
@@ -137,6 +164,7 @@ func main() ret Int {
           let sound: List(Float) = audio.renderOffline(frames: wanted - audio.renderedFrames)
         }
         let workStart: Int = nowNs()
+        let allocatedBefore: Int = allocationCount()
         let arrived: Bool = pipeline.uploadDecoded(resources: resources, maxUploads: 2)
         let changed: Bool = player.refreshFromPipeline(
           pipeline: pipeline
@@ -196,6 +224,9 @@ func main() ret Int {
         }
         pollSubmissions(inFlight: inFlight, resources: resources)
         workTimes.add(value: nowNs() - workStart)
+        if refresh > 30 {
+          allocations.add(value: allocationCount() - allocatedBefore)
+        }
         # the timed frame done: read its timestamps, later, without waiting
         let wasTimed: Bool = timedSubmissions.length() > 0
         pollSubmissions(inFlight: timedSubmissions, resources: resources)
@@ -224,6 +255,11 @@ func main() ret Int {
         "  frames shown {player.shownFrames}, skipped {player.droppedFrames}, late refreshes {player.lateRefreshes}"
       )
       log("  main thread work per refresh: {summary(times: workTimes)}")
+      log("  allocations per refresh, after the first 30: {countSummary(counts: allocations)}")
+      if sitesPath.length() > 0 {
+        let written: Bool = allocationSitesEnd(path: sitesPath)
+        log("  allocation sites written to {sitesPath}: {written}")
+      }
       log("  decoded ahead of the frame shown, at least: {aheadLeast} frames")
       if timingAvailable(timing: timing) {
         log(

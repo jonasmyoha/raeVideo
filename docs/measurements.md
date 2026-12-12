@@ -136,6 +136,30 @@ conversion alone, and its 1 to 1.2 ms per 4K frame is what a GPU budget should
 count. Half the 59.94 fps frames are timed because a sample takes about a
 refresh to come back.
 
+### Allocations a refresh — 2026-12-12
+
+Rae 0.4.254-0.4.256 made a still 2D frame allocate nothing, with a rule for when such work is worth
+it (Rae docs/profiling.md "Allocations a frame"): when the count grows with the content, on a
+real-time thread, or in a hot loop; a small fixed count a frame (about a microsecond) is not.
+checks/pipeline4k counts the allocations of each refresh (every thread's, the decode worker's too)
+and, with a second argument, writes their call stacks (Sys.allocationSitesBegin). The 29.97 fps
+H.264 file, 571 refreshes after the first 30, on Rae 0.4.260:
+
+| | per refresh (mean / most) | in all |
+|---|---|---|
+| before (video 0.17.0) | 3 / 37 | 1993 |
+| after (video 0.17.1) | 2 / 36 | 1383 |
+
+What they are: per frame decoded, its packet read (MediaReader.readPacket), the message to the main
+thread (DecodeWorker) and its conversion parameters (FrameCache.storeFrame); per frame first shown,
+its bind group (the "most"); the rest is Rae's audio package playing the file's sound and the
+check's own strings. They grow with frames decoded, which are new content, not with refreshes.
+What went: recordShow rebuilt and rewrote the conversion's bounds (gpu/GpuCompute boundsBytes, two
+lists) on every show; FrameOutput writes them once when it is made, and a show allocates nothing.
+Export (VideoEncoder.encodeTexture) keeps its few a frame: it runs offline, and its packets are
+the content. The machine was heavily loaded (load average above 300) during these runs, so their
+frame times and skips are not a measurement.
+
 ## Thumbnails of a 4K file — 2026-11-15
 
 What it measures: `checks/thumbnails4k/Main.rae`, run by hand after

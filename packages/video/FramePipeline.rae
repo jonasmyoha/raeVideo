@@ -65,7 +65,10 @@ type FrameOutput {
   height: Int
   picture: TextureId
   pictureView: TextureViewId
+  # the conversion's bounds (its element count, one per pixel), written once:
+  # every show of a frame dispatches `workgroups` with them
   bounds: ComputeBounds
+  workgroups: Int
   nv12Pipeline: PipelineId
   planarPipeline: PipelineId
 }
@@ -336,10 +339,26 @@ func createFrameOutput(
     usage: WGPUTextureUsage_StorageBinding + WGPUTextureUsage_TextureBinding + WGPUTextureUsage_CopySrc
   ) {
     if let pictureView: TextureViewId = createTextureView(resources: resources, texture: picture) {
+      let workgroups: Int = workgroupCountFor(
+        elementCount: width * height
+        workgroupSize: conversionWorkgroupSize
+      )
+      if workgroups < 1 or workgroups > maxWorkgroupsPerDimension {
+        ret none
+      }
       if let bounds: ComputeBounds = createComputeBounds(
         resources: resources
         workgroupSize: conversionWorkgroupSize
       ) {
+        let written: Bool = writeBuffer(
+          resources: resources
+          id: bounds.buffer
+          offset: 0
+          bytes: boundsBytes(elementCount: width * height, workgroups: workgroups)
+        )
+        if not written {
+          ret none
+        }
         if let nv12Pipeline: PipelineId = createBoundedComputePipeline(
           resources: resources
           wgsl: nv12.text
@@ -358,6 +377,7 @@ func createFrameOutput(
               picture: picture
               pictureView: pictureView
               bounds: bounds
+              workgroups: workgroups
               nv12Pipeline: nv12Pipeline
               planarPipeline: planarPipeline
             }
@@ -367,50 +387,6 @@ func createFrameOutput(
     }
   }
   ret none
-}
-
-# gpu/GpuCompute's recordBoundedCompute, its pass writing timestamps where
-# `timestampWrites` points (null: untimed). Rae has the timed dispatch
-# (recordComputeTimed) but not this bounded form of it.
-func recordBoundedComputeTimed(
-  recording: mod Recording
-  resources: view GpuResources
-  pipeline: view PipelineId
-  bindGroup: view BindGroupId
-  bounds: view ComputeBounds
-  elementCount: view Int
-  timestampWrites: copy Ptr
-) ret Bool {
-  let workgroups: Int = workgroupCountFor(
-    elementCount: elementCount
-    workgroupSize: bounds.workgroupSize
-  )
-  if workgroups is 0 {
-    ret true
-  }
-  if workgroups > maxWorkgroupsPerDimension {
-    ret false
-  }
-  if writeBuffer(
-    resources: resources
-    id: bounds.buffer
-    offset: 0
-    bytes: boundsBytes(elementCount: elementCount, workgroups: workgroups)
-  ) is false {
-    ret false
-  }
-  unsafe {
-    ret recordComputeTimed(
-      recording: recording
-      resources: resources
-      pipeline: pipeline
-      bindGroup: bindGroup
-      workgroupsX: workgroups
-      workgroupsY: 1
-      workgroupsZ: 1
-      timestampWrites: timestampWrites
-    )
-  }
 }
 
 func outputPipeline(output: view FrameOutput, layout: view FrameLayout) ret PipelineId {
@@ -507,13 +483,16 @@ func recordShow(
   }
   this.hits = this.hits + 1
   unsafe {
-    ret recordBoundedComputeTimed(
+    # the bounds were written with the output: a show writes nothing and
+    # allocates nothing
+    ret recordComputeTimed(
       recording: recording
       resources: resources
       pipeline: outputPipeline(output: output, layout: layout)
       bindGroup: bindGroup
-      bounds: output.bounds
-      elementCount: output.width * output.height
+      workgroupsX: output.workgroups
+      workgroupsY: 1
+      workgroupsZ: 1
       timestampWrites: timestampWrites
     )
   }
