@@ -64,6 +64,12 @@ Read `docs/scope.md` first. In short:
   100 columns; the build formats first, `RAE_FORMAT=check` refuses to write.
 - Real-time code (the audio thread) does not allocate, lock or wait;
   `RAE_REALTIME_CHECK=1` checks it in the offline tests.
+- Allocations: sensible, not zero (Rae's rule of 2026-12-11, Rae docs/profiling.md
+  "Allocations a frame"). Remove an allocation only when its count grows with the
+  content (one per particle, card, row or message each frame), or when it sits in a
+  hot loop or the audio thread. A few dozen fixed allocations a frame are fine.
+  Measure before working on it (`Sys.allocationCount`; checks/pipeline4k counts a
+  refresh's and can write their call stacks).
 
 ## Building and testing
 
