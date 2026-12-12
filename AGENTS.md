@@ -15,8 +15,8 @@ Read `docs/scope.md` first. In short:
 - `packages/ffmpeg`: FFmpeg as a backend of the Media API, a separate package
   so a program that does not import it never ships FFmpeg.
 - **Not here:** engine-level audio and the language's `lib` (Rae, including
-  `lib/media` and `lib/webgpu`), the editor's timeline and grading UI
-  (`mediaeditor`), Myoha's accounts and licenses (`myohaPlatform`).
+  `lib/media` and `lib/webgpu`), the media editor's timeline and grading UI (its
+  own repository), and accounts and licenses (the platform's repository).
 
 ## Licenses: the hard rule
 
