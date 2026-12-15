@@ -21,7 +21,7 @@ for dir in tests/*/ examples/*/; do
   [ -f "$dir/config.env" ] && environment=$(grep -v '^#' "$dir/config.env" | tr '\n' ' ')
   output=$(env $environment RAE_FORMAT=check perl -e 'alarm shift; exec @ARGV' 600 \
     ./rae run "$dir/Main.rae" 2>&1 | grep -v '^@@' | grep -v '^note: RAE_ROOT is set' |
-    grep -v '^\[present\]')
+    grep -v '^\[present\]' | grep -v '^\[gpu\] shader-f16: ')
   if [ "$output" = "$(cat "$dir/expected.txt")" ]; then
     echo "PASS: $name"
     passed=$((passed + 1))
