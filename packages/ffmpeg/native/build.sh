@@ -30,8 +30,8 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 INSTALL="$RAE_PACKAGE_INSTALL"
 CACHE="${RAE_PACKAGE_CACHE:-$INSTALL.cache}"
 
-VERSION="9.0.2"
-SHA256="8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e"
+VERSION="9.1"
+SHA256="1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433"
 URL="https://ffmpeg.org/releases/ffmpeg-$VERSION.tar.xz"
 # What it can decode, encode, read and write; nothing else is built
 COMPONENTS=(

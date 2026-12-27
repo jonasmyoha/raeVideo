@@ -21,7 +21,7 @@ The design is [docs/design.md](docs/design.md); what lives here,
   AudioToolbox (`AacEncoder`) and MOV / MP4 writing (`MediaWriter`, its boxes from
   Rae's `media/Mp4Writer`), and a simple player on Rae's audio clock
   (`VideoPlayer`). It depends on Rae's `audio` package 0.31.0.
-- `packages/ffmpeg` (0.11.2): FFmpeg 9.0.2, built LGPL-only from its pinned
+- `packages/ffmpeg` (0.12.0): FFmpeg 9.1, built LGPL-only from its pinned
   tarball the first time a program uses the package, loaded at run time, as
   one more decoder of the video package (DNxHD/DNxHR, VP8, VP9, FFV1, ProRes):
   `addFfmpegBackend(table:)`, and encoder (DNxHR LB and HQ, FFV1; on one thread per core):
@@ -55,8 +55,8 @@ dep video: {
 dep ffmpeg: {
   git: "https://github.com/jonasmyoha/raeVideo.git"
   subdir: "packages/ffmpeg"
-  version: "0.11.2"
-  hash: "git-tree:4d27849db750e37c5ee1005d5f4ce1864131e076"
+  version: "0.12.0"
+  hash: "git-tree:f04982df6c189c303c30d2991023393e19122435"
 }
 ```
 

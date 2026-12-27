@@ -1,4 +1,4 @@
-FFmpeg 9.0.2: LGPL version 2.1 or later
+FFmpeg 9.1: LGPL version 2.1 or later
 its configure line has --disable-gpl and no --enable-gpl or --enable-nonfree: true
 without the FFmpeg backend: no backend decodes AVdh here
 with it: 30 frames, 320x180, three planes, 4:2:2 (limited range), matrix BT.709: true

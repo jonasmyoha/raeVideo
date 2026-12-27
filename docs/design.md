@@ -230,6 +230,10 @@ codec (`EncoderBackend`), the frame converted to planar Y'CbCr on the GPU
 (`rgbaToPlanar.wgsl`) and read back. FFV1's extradata goes in MOV's `glbl` box,
 which `MediaReader` reads back.
 
+**Then, 2026-12-27: `packages/ffmpeg` 0.12.0** builds FFmpeg 9.1 (its SHA-256 pinned in
+`native/build.sh` and named in `legal/NOTICE.md`), with the same configure line; the glue needed
+no change, and the round trips and the bundle check pass with it.
+
 **Then, 2026-11-15: `packages/ffmpeg` 0.4.0, FFmpeg in a shipped app.** A Rae
 program is a bare executable (Rae makes no `.app` yet), so the package gives
 what a macOS app needs to carry FFmpeg, and the check of it:
