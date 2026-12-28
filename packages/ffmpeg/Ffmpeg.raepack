@@ -2,7 +2,7 @@ pack Ffmpeg {
   format: "raepack"
   version: 1
   meta: {
-    version: "0.12.0"
+    version: "0.12.1"
   }
   rae: {
     version: "0.4.341"
@@ -11,8 +11,8 @@ pack Ffmpeg {
     dep video: {
       git: "https://github.com/jonasmyoha/raeVideo.git"
       subdir: "packages/video"
-      version: "0.17.2"
-      hash: "git-tree:e1c438cbf4cbb672683aebfe1563eceed2e7ff2f"
+      version: "0.17.3"
+      hash: "git-tree:73b63101b9ab8b203c2a1a78180631028896715d"
     }
   }
   native: {
