@@ -119,7 +119,7 @@ func addSource(
   }
   let ok: Bool = index.error.length() is 0
   var worker: Task(Int) = spawn thread decodeWorker(
-    path: "{path}"
+    path: copy path
     table: own tableCopy
     sourceNumber: number
     requests: requests
@@ -129,7 +129,7 @@ func addSource(
   )
   this.sources.add(value: own PipelineSource {
     number: number
-    path: "{path}"
+    path: copy path
     index: own index
     requests: requests
     running: running
@@ -146,7 +146,7 @@ func addSource(
 
 func sourceError(this: view FramePipeline, sourceNumber: view Int) ret String {
   if let source: view PipelineSource = this.sources.viewAt(index: sourceNumber - 1) {
-    ret "{source.index.error}"
+    ret copy source.index.error
   }
   ret "no source {sourceNumber}"
 }

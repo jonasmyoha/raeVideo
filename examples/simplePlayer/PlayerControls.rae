@@ -70,7 +70,7 @@ type PlayerApp {
 func createPlayerApp(path: view String, player: own VideoPlayer) ret PlayerApp {
   ret PlayerApp {
     player: own player
-    path: "{path}"
+    path: copy path
     choosing: false
     picture: none
     inFlight: {}
@@ -104,7 +104,7 @@ func pollOpenedFile(app: mod PlayerApp, audio: mod AudioEngine) ret Bool {
   app.choosing = false
   app.player.close(audio: audio)
   app.player = openVideoPlayer(path: picked, table: defaultVideoBackends())
-  app.path = "{picked}"
+  app.path = copy picked
   app.dragging = false
   app.workTimes.clear()
   if app.player.error.length() > 0 {
@@ -334,7 +334,7 @@ func setSpriteKey(world: mod UiWorld, nodeId: view String, key: view String) {
   }
   let sprite: mod Sprite = componentMod(this: world.sprites, entityId: entityId)
   if sprite.textureKey is not key {
-    sprite.textureKey = "{key}"
+    sprite.textureKey = copy key
   }
 }
 

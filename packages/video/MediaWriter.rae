@@ -121,7 +121,7 @@ func openMediaWriter(path: view String, container: view ContainerKind) ret Media
 func newTrack(sound: view Bool, codec: view String, timescale: view Int) ret WriterTrack {
   ret WriterTrack {
     sound: sound
-    codec: "{codec}"
+    codec: copy codec
     width: 0
     height: 0
     channels: 0

@@ -50,7 +50,7 @@ func openFrameStream(
 ) ret FrameStream {
   var reader: MediaReader = openMediaReader(path: path)
   let trackIndex: Int = reader.videoTrackIndex()
-  var error: String = "{reader.error}"
+  var error: String = copy reader.error
   if error.length() is 0 and trackIndex < 0 {
     error = "{path} has no video track"
   }
@@ -64,7 +64,7 @@ func openFrameStream(
     depth: depth
   )
   if error.length() is 0 and decoder.handle is 0 {
-    error = "{decoder.error}"
+    error = copy decoder.error
   }
   let order: List(Int) = reader.presentationOrder(trackIndex: trackIndex)
   var frameOfSample: List(Int) = List.create(Int, cap: max(a: 1, b: order.length()))

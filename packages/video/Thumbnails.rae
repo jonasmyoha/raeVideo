@@ -99,7 +99,7 @@ func requestThumbnail(
   this.nextRequestId = this.nextRequestId + 1
   this.requests.channelSend(value: ThumbnailRequest {
     requestId: requestId
-    path: "{path}"
+    path: copy path
     frameIndex: frameIndex
     exact: exact
     width: width
@@ -155,13 +155,13 @@ type Scaler {
 func failedThumbnail(request: view ThumbnailRequest, error: view String) ret Thumbnail {
   ret Thumbnail {
     requestId: request.requestId
-    path: "{request.path}"
+    path: copy request.path
     frameIndex: request.frameIndex
     shownFrame: -1
     width: 0
     height: 0
     pixels: {}
-    error: "{error}"
+    error: copy error
   }
 }
 
@@ -296,7 +296,7 @@ func openFileIndex(
   }
   files.add(
     value: OpenFile {
-      path: "{path}"
+      path: copy path
       stream: openFrameStream(path: path, table: table)
       lastUsed: tick
     }
@@ -417,7 +417,7 @@ func makeThumbnail(
   }
   ret Thumbnail {
     requestId: request.requestId
-    path: "{request.path}"
+    path: copy request.path
     frameIndex: request.frameIndex
     shownFrame: shownFrame
     width: width

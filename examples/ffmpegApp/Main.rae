@@ -105,7 +105,7 @@ func main() ret Int {
       log("FFmpeg did not load: {ffmpegProblem()}")
       ret 1
     }
-    log("{ffmpegLibraryFolder()}")
+    log(ffmpegLibraryFolder())
     ret 0
   }
   ret showFile(path: first)

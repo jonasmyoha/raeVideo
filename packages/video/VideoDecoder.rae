@@ -233,7 +233,7 @@ func openVideoDecoder(
     backend: VideoBackend.none
     backendNumber: 0
     handle: 0
-    codec: "{track.codec}"
+    codec: copy track.codec
     width: track.width
     height: track.height
     tags: tags

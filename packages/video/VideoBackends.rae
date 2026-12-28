@@ -38,7 +38,7 @@ func videoToolboxRef() ret VideoBackendRef {
 # A registered backend, `number` from registerBackend, for a codec it calls
 # `codecName`
 func registeredRef(number: view Int, codecName: view String) ret VideoBackendRef {
-  ret VideoBackendRef { kind: VideoBackend.registered, number: number, codecName: "{codecName}" }
+  ret VideoBackendRef { kind: VideoBackend.registered, number: number, codecName: copy codecName }
 }
 
 func backendName(backend: view VideoBackendRef) ret String {
@@ -95,7 +95,7 @@ func addBackend(
   }
   var backends: List(VideoBackendRef) = {}
   backends.add(value: backend)
-  this.add(value: { codec: "{codec}", backends: backends })
+  this.add(value: { codec: copy codec, backends: backends })
 }
 
 # Gives a backend's C calls (a RaeVideoBackendCalls, native/rae_video.h) to

@@ -86,7 +86,7 @@ func failedReader(error: view String) ret MediaReader {
     decodeShifts: {}
     colorTags: {}
     globalHeaders: {}
-    error: "{error}"
+    error: copy error
   }
 }
 
@@ -128,7 +128,7 @@ func openMediaReader(path: view String) ret MediaReader {
         decodeShifts: decodeShiftsOf(movie: movie)
         colorTags: colorTagsOf(moov: moov)
         globalHeaders: globalHeadersOf(moov: moov)
-        error: "{movie.error}"
+        error: copy movie.error
       }
     }
     offset = offset + box.size

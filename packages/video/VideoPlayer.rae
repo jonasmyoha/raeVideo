@@ -68,7 +68,7 @@ func openVideoPlayer(path: view String, table: view List(VideoBackendChoice)) re
   var frames: FrameStream = openFrameStream(path: path, table: table)
   let hasSound: Bool = frames.reader.audioTrackIndex() >= 0
   ret VideoPlayer {
-    path: "{path}"
+    path: copy path
     frames: frames
     hasSound: hasSound
     voice: { value: 0 }
@@ -82,7 +82,7 @@ func openVideoPlayer(path: view String, table: view List(VideoBackendChoice)) re
     droppedFrames: 0
     lateRefreshes: 0
     ended: false
-    error: "{frames.error}"
+    error: copy frames.error
   }
 }
 

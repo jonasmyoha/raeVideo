@@ -82,7 +82,7 @@ func main() ret Int {
         longestCall = max(a: longestCall, b: nowNs() - callStart)
         arrived = arrived + 1
         if thumbnail.error.length() > 0 {
-          failed = "{thumbnail.error}"
+          failed = copy thumbnail.error
         } else if counterOf(thumbnail: thumbnail) is thumbnail.shownFrame and (not exact or thumbnail.shownFrame is thumbnail.frameIndex) {
           right = right + 1
         }

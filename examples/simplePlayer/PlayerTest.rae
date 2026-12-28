@@ -429,7 +429,7 @@ func runPlayerTest(
       let entityId: EntityId = nodeEntityFor(world: world, nodeId: "PlayIcon")
       if componentHas(this: world.sprites, entityId: entityId) {
         let sprite: view Sprite = componentView(this: world.sprites, entityId: entityId)
-        icon = "{sprite.textureKey}"
+        icon = copy sprite.textureKey
       }
       check(
         test: test

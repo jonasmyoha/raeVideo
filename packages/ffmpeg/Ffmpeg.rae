@@ -29,7 +29,7 @@ type FfmpegCodec {
 }
 
 func ffmpegCodec(codec: view String, decoder: view String) ret FfmpegCodec {
-  ret FfmpegCodec { codec: "{codec}", decoder: "{decoder}" }
+  ret FfmpegCodec { codec: copy codec, decoder: copy decoder }
 }
 
 # The codecs this package decodes, by their MP4 / MOV four characters: the ones
