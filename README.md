@@ -10,10 +10,12 @@ The design is [docs/design.md](docs/design.md); what lives here,
 
 ## Packages
 
-- `packages/video` (0.17.4): MP4 and MOV reading (`MediaReader`), decoding
+- `packages/video` (0.18.0): MP4 and MOV reading (`MediaReader`), decoding
   through VideoToolbox on Apple (H.264, HEVC, ProRes: `VideoDecoder`,
   `FrameStream`) or a registered backend, a frame on the GPU as RGBA
-  (`YuvPicture`), 10-bit frames as linear light in rgba16float
+  (`YuvPicture`), 10-bit frames kept at their depth by the frame pipeline
+  (`addSource(depth: FrameDepth.source)`, shown into a deep `FrameOutput`:
+  display R'G'B' in rgba16float), 10-bit frames as linear light in rgba16float
   (`LinearPicture`), the frame pipeline (`FramePipeline`: decode-ahead on worker
   threads for several files, a GPU frame cache with a budget, scrubbing),
   thumbnails made on a worker thread (`Thumbnails`), encoding through
@@ -49,8 +51,8 @@ A program takes a package by git at a release tag:
 dep video: {
   git: "https://github.com/jonasmyoha/raeVideo.git"
   subdir: "packages/video"
-  version: "0.17.4"
-  hash: "git-tree:6f10dc34cf72f829bb16cfbb4c722b3a1821b0f7"
+  version: "0.18.0"
+  hash: "git-tree:839c0dbbbbf43cadbcae822108555a86c07c192d"
 }
 dep ffmpeg: {
   git: "https://github.com/jonasmyoha/raeVideo.git"

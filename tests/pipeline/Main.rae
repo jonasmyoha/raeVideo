@@ -16,11 +16,18 @@
 #    whose first frames are named ahead (decode-ahead); the refresh at the cut
 #    shows the second file's frame 0, cached, and no refresh misses a frame
 #    (a refresh the OS woke more than 8 ms late is not counted).
+# 5. At its depth: the 10-bit HEVC ramp (tests/media/ramp10Hevc.mp4, full
+#    range, a luma code a column, 0 to 1023) added with FrameDepth.source, its
+#    frame 0 kept in 16-bit planes and shown into a deep (rgba16float) output:
+#    1024 distinct values along the ramp, rising; added at 8 bits and shown into
+#    the same output, at most 256 (the banding the deep path avoids).
 import Math
 open gpu/GpuIds
 open gpu/GpuLifetime
 open gpu/GpuResources
 open video/FrameCache
+open video/LinearPicture
+open video/VideoDecoder
 open video/FramePipeline
 open video/VideoBackends
 open video/YuvPicture
@@ -293,6 +300,95 @@ func cutOnTime(resources: mod GpuResources, output: view FrameOutput) ret Bool {
   ret ok
 }
 
+# The ramp's red along its row (frame 0 of the 10-bit HEVC ramp shown into `output`): the number
+# of distinct values, and whether they rise; -1 when it did not show
+func rampLevels(
+  resources: mod GpuResources
+  output: view FrameOutput
+  depth: view FrameDepth
+) ret List(Int) {
+  var pipeline: FramePipeline = createFramePipeline(budgetBytes: 64 * 1024 * 1024)
+  let source: Int = pipeline.addSource(
+    path: "tests/media/ramp10Hevc.mp4"
+    table: defaultVideoBackends()
+    depth: depth
+  )
+  var result: List(Int) = List(Int) { -1, 0 }
+  if waitCached(
+    pipeline: pipeline
+    resources: resources
+    sourceNumber: source
+    frameIndex: 0
+  ) {
+    var shown: Bool = false
+    if var recording: Recording = beginRecording(resources: resources) {
+      shown = pipeline.recordShow(
+        resources: resources
+        recording: recording
+        output: output
+        sourceNumber: source
+        frameIndex: 0
+      )
+      if let submission: SubmissionId = submit(resources: resources, recording: recording) {
+        let done: Bool = awaitSubmission(resources: resources, id: submission)
+      }
+    }
+    if shown {
+      let pixels: List(UInt8) = readOutput(output: output, resources: resources)
+      let y: Int = output.height * 5 / 8
+      var distinct: Int = 0
+      var rising: Bool = true
+      var last: Float64 = -1.0
+      loop var i: Int = 0, i < 1024, ++i {
+        let at: Int = (y * output.width + 128 + i) * 8
+        let value: Float64 = halfToFloat(
+          bits: (pixels.copyAtDefault(index: at) as Int) + (pixels.copyAtDefault(index: at + 1) as Int) * 256
+        )
+        if value is not last {
+          distinct = distinct + 1
+        }
+        rising = rising and value >= last
+        last = value
+      }
+      result = List(Int) { distinct, 0 }
+      if rising {
+        result.set(index: 1, value: 1)
+      }
+    }
+  }
+  pipeline.close(resources: resources)
+  ret result
+}
+
+func deepRamp(resources: mod GpuResources) ret Bool {
+  if let output: FrameOutput = createFrameOutput(
+    resources: resources
+    width: 1280
+    height: 720
+    deep: true
+  ) {
+    let deep: List(Int) = rampLevels(resources: resources, output: output, depth: FrameDepth.source)
+    let eight: List(Int) = rampLevels(
+      resources: resources
+      output: output
+      depth: FrameDepth.eightBit
+    )
+    let ok: Bool = deep.copyAtDefault(index: 0) is 1024 and deep.copyAtDefault(index: 1) is 1 and eight.copyAtDefault(
+      index: 0
+    ) >= 0 and eight.copyAtDefault(index: 0) <= 256
+    log(
+      "the 10-bit HEVC ramp at its depth into a deep output: {deep.copyAtDefault(index: 0)} distinct values of 1024, rising {deep.copyAtDefault(
+        index: 1
+      ) is 1}; at 8 bits into the same output: {eight.copyAtDefault(index: 0)} (at most 256 {eight.copyAtDefault(
+        index: 0
+      ) <= 256})"
+    )
+    ret ok
+  }
+  log("FAIL: no deep output")
+  ret false
+}
+
 func main() ret Int {
   var ready: Int = 0
   unsafe {
@@ -311,6 +407,7 @@ func main() ret Int {
       ok = stepBack(resources: resources, output: output) and ok
       ok = budgetHolds(resources: resources, output: output) and ok
       ok = cutOnTime(resources: resources, output: output) and ok
+      ok = deepRamp(resources: resources) and ok
       if not ok {
         log("FAIL")
         ret 1

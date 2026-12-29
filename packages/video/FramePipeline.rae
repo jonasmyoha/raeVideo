@@ -59,10 +59,15 @@ type PipelineSource {
   closed: Bool
 }
 
-# An RGBA texture a cached frame is shown in, and the conversion passes for it
+# An RGBA texture a cached frame is shown in, and the conversion passes for it:
+# rgba8unorm, or rgba16float when `deep` (a frame kept at 10 bits then shows at
+# its depth; into an 8-bit output it is rounded to 8)
 type FrameOutput {
   width: Int
   height: Int
+  deep: Bool = false
+  # frames deeper than 8 bits, two planes (video/LinearPicture's linearTwoPlanes16)
+  deepPipeline: PipelineId = noPipelineId()
   picture: TextureId
   pictureView: TextureViewId
   # the conversion's bounds (its element count, one per pixel), written once:
@@ -98,11 +103,14 @@ func createFramePipeline(budgetBytes: view Int) ret FramePipeline {
 }
 
 # Opens a file and starts its worker: the source's number (1 and up), or 0
-# when the file cannot give frames (`sourceError` says why)
+# when the file cannot give frames (`sourceError` says why). At `depth`
+# FrameDepth.source a 10-bit file's frames stay 10-bit (the cache keeps them in
+# 16-bit planes; show them into a deep FrameOutput).
 func addSource(
   this: mod FramePipeline
   path: view String
   table: view List(VideoBackendChoice)
+  depth: view FrameDepth = FrameDepth.eightBit
 ) ret Int {
   let number: Int = this.sources.length() + 1
   let index: FrameStream = openFrameStream(path: path, table: table)
@@ -121,6 +129,7 @@ func addSource(
   var worker: Task(Int) = spawn thread decodeWorker(
     path: copy path
     table: own tableCopy
+    depth: depth
     sourceNumber: number
     requests: requests
     results: this.results
@@ -323,19 +332,43 @@ func uploadDecoded(
 }
 
 # The RGBA texture cached frames of width x height are shown in, with its
-# conversion passes; none when the GPU refuses
+# conversion passes; none when the GPU refuses. `deep`: rgba16float.
 func createFrameOutput(
   resources: mod GpuResources
   width: view Int
   height: view Int
+  deep: view Bool = false
 ) ret opt FrameOutput {
   let nv12: Shader = shader(files: ["lib/gpu/computeBounds.wgsl", "yuvToRgb.wgsl"])
   let planar: Shader = shader(files: ["lib/gpu/computeBounds.wgsl", "yuvPlanarToRgb.wgsl"])
+  let twoPlanes16: Shader = shader(
+    files: ["lib/gpu/computeBounds.wgsl", "linearCommon.wgsl", "linearTwoPlanes16.wgsl"]
+  )
+  # the passes write the output's format
+  var format: Int32 = WGPUTextureFormat_RGBA8Unorm
+  var nv12Text: String = nv12.text
+  var planarText: String = planar.text
+  var deepText: String = twoPlanes16.text.replace(
+    old: "texture_storage_2d<rgba16float, write>"
+    new: "texture_storage_2d<rgba8unorm, write>"
+  )
+  if deep {
+    format = WGPUTextureFormat_RGBA16Float
+    nv12Text = nv12.text.replace(
+      old: "texture_storage_2d<rgba8unorm, write>"
+      new: "texture_storage_2d<rgba16float, write>"
+    )
+    planarText = planar.text.replace(
+      old: "texture_storage_2d<rgba8unorm, write>"
+      new: "texture_storage_2d<rgba16float, write>"
+    )
+    deepText = twoPlanes16.text
+  }
   if let picture: TextureId = createTexture(
     resources: resources
     width: width
     height: height
-    format: WGPUTextureFormat_RGBA8Unorm
+    format: format
     usage: WGPUTextureUsage_StorageBinding + WGPUTextureUsage_TextureBinding + WGPUTextureUsage_CopySrc
   ) {
     if let pictureView: TextureViewId = createTextureView(resources: resources, texture: picture) {
@@ -361,19 +394,30 @@ func createFrameOutput(
         }
         if let nv12Pipeline: PipelineId = createBoundedComputePipeline(
           resources: resources
-          wgsl: nv12.text
+          wgsl: nv12Text
           entryPoint: "main"
           bounds: bounds
         ) {
           if let planarPipeline: PipelineId = createBoundedComputePipeline(
             resources: resources
-            wgsl: planar.text
+            wgsl: planarText
             entryPoint: "main"
             bounds: bounds
           ) {
+            var deepPipeline: PipelineId = noPipelineId()
+            if let made: PipelineId = createBoundedComputePipeline(
+              resources: resources
+              wgsl: deepText
+              entryPoint: "main"
+              bounds: bounds
+            ) {
+              deepPipeline = made
+            }
             ret FrameOutput {
               width: width
               height: height
+              deep: deep
+              deepPipeline: deepPipeline
               picture: picture
               pictureView: pictureView
               bounds: bounds
@@ -389,7 +433,14 @@ func createFrameOutput(
   ret none
 }
 
-func outputPipeline(output: view FrameOutput, layout: view FrameLayout) ret PipelineId {
+func outputPipeline(
+  output: view FrameOutput
+  layout: view FrameLayout
+  bitDepth: view Int = 8
+) ret PipelineId {
+  if bitDepth > 8 {
+    ret output.deepPipeline
+  }
   if layout is FrameLayout.nv12 {
     ret output.nv12Pipeline
   }
@@ -446,12 +497,14 @@ func recordShow(
   this.shownSource = sourceNumber
   this.shownFrame = frameIndex
   var layout: FrameLayout = FrameLayout.unsupported
+  var bitDepth: Int = 8
   var bindGroup: BindGroupId = noBindGroupId()
   if let entry: mod CachedFrame = this.cache.frames.modAt(index: index) {
     if entry.width is not output.width or entry.height is not output.height {
       ret false
     }
     layout = entry.layout
+    bitDepth = entry.bitDepth
     if entry.boundOutput is not output.picture.slot {
       if entry.boundOutput >= 0 {
         let gone: Bool = retireBindGroup(resources: resources, id: entry.bindGroup)
@@ -466,7 +519,7 @@ func recordShow(
       let noSamplers: List(SamplerId) = {}
       if let made: BindGroupId = createBoundedBindGroup(
         resources: resources
-        pipeline: outputPipeline(output: output, layout: entry.layout)
+        pipeline: outputPipeline(output: output, layout: entry.layout, bitDepth: entry.bitDepth)
         bounds: output.bounds
         buffers: buffers
         textureViews: views
@@ -488,7 +541,7 @@ func recordShow(
     ret recordComputeTimed(
       recording: recording
       resources: resources
-      pipeline: outputPipeline(output: output, layout: layout)
+      pipeline: outputPipeline(output: output, layout: layout, bitDepth: bitDepth)
       bindGroup: bindGroup
       workgroupsX: output.workgroups
       workgroupsY: 1
@@ -534,11 +587,17 @@ func close(this: mod FramePipeline, resources: mod GpuResources) {
 }
 
 # The output's RGBA bytes, read back from the GPU (waited for): for tests
+# The output's texture read back: 4 bytes a pixel, or 8 (half floats) when deep
 func readOutput(output: view FrameOutput, resources: mod GpuResources) ret List(UInt8) {
+  var texelBytes: Int = 4
+  if output.deep {
+    texelBytes = 8
+  }
   ret readTexture(
     resources: resources
     texture: output.picture
     width: output.width
     height: output.height
+    texelBytes: texelBytes
   )
 }

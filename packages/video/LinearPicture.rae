@@ -90,12 +90,33 @@ func transferCode(transfer: view TransferFunction) ret Int {
 
 # The LinearParameters uniform of linearCommon.wgsl (64 bytes)
 func linearParameterBytes(this: view LinearPicture, frame: view VideoFrame) ret List(UInt8) {
+  ret linearParametersOf(
+    width: this.width
+    height: this.height
+    layout: this.layout
+    bitDepth: this.bitDepth
+    frame: frame
+    transfer: transferCode(transfer: frame.transfer)
+  )
+}
+
+# The LinearParameters uniform for a frame of this size, layout and depth, with transfer code
+# `transfer` (linearCommon.wgsl's: 5 none, which keeps the R'G'B' as it is: video/FrameCache's
+# deep frames)
+func linearParametersOf(
+  width: view Int
+  height: view Int
+  layout: view FrameLayout
+  bitDepth: view Int
+  frame: view VideoFrame
+  transfer: view Int
+) ret List(UInt8) {
   var bytes: List(UInt8) = List.create(UInt8, cap: 64)
   var lumaOffset: Float = 16.0
   var lumaRange: Float = 219.0
   var chromaOffset: Float = 128.0
   var chromaRange: Float = 224.0
-  if this.bitDepth > 8 {
+  if bitDepth > 8 {
     lumaOffset = 64.0
     lumaRange = 876.0
     chromaOffset = 512.0
@@ -105,7 +126,7 @@ func linearParameterBytes(this: view LinearPicture, frame: view VideoFrame) ret 
     lumaOffset = 0.0
     lumaRange = 255.0
     chromaRange = 255.0
-    if this.bitDepth > 8 {
+    if bitDepth > 8 {
       lumaRange = 1023.0
       chromaRange = 1023.0
     }
@@ -119,14 +140,14 @@ func linearParameterBytes(this: view LinearPicture, frame: view VideoFrame) ret 
   addFloat(bytes: bytes, value: coefficients.cbToGreen)
   addFloat(bytes: bytes, value: coefficients.crToGreen)
   addFloat(bytes: bytes, value: coefficients.cbToBlue)
-  addWord(bytes: bytes, word: this.width)
-  addWord(bytes: bytes, word: this.height)
-  addWord(bytes: bytes, word: chromaWidthDivisorOf(layout: this.layout))
-  addWord(bytes: bytes, word: chromaHeightDivisorOf(layout: this.layout))
+  addWord(bytes: bytes, word: width)
+  addWord(bytes: bytes, word: height)
+  addWord(bytes: bytes, word: chromaWidthDivisorOf(layout: layout))
+  addWord(bytes: bytes, word: chromaHeightDivisorOf(layout: layout))
   addWord(bytes: bytes, word: frame.planeWidth(plane: 1))
   addWord(bytes: bytes, word: frame.planeHeight(plane: 1))
-  addWord(bytes: bytes, word: transferCode(transfer: frame.transfer))
-  addWord(bytes: bytes, word: 16 - this.bitDepth)
+  addWord(bytes: bytes, word: transfer)
+  addWord(bytes: bytes, word: 16 - bitDepth)
   ret bytes
 }
 

@@ -13,12 +13,19 @@
 # layout (no texture is made per frame while playing), and released when only
 # another size or layout would fit. A frame that cannot fit even then is
 # refused, and counted.
+#
+# A frame deeper than 8 bits (from a source opened at its depth: 10-bit HEVC or
+# ProRes, two planes) keeps its codes in 16-bit integer planes (r16uint Y,
+# rg16uint CbCr, 3 bytes a pixel for 4:2:0) with video/LinearPicture's
+# parameters, its transfer "none": shown into a deep FrameOutput it is display
+# R'G'B' in rgba16float, as the 8-bit frames are, at its own depth.
 import Math
 open gpu/GpuIds
 open gpu/GpuLifetime
 open gpu/GpuResources
 open video/VideoDecoder
 open video/YuvPicture
+open video/LinearPicture
 open webgpu/WebgpuEnums
 
 type CachedFrame {
@@ -28,6 +35,8 @@ type CachedFrame {
   width: Int
   height: Int
   layout: FrameLayout
+  # 8, or the depth of a frame kept at its own (16-bit planes)
+  bitDepth: Int = 8
   planes: List(TextureId)
   planeViews: List(TextureViewId)
   parameters: BufferId
@@ -65,15 +74,24 @@ func createFrameCache(budgetBytes: view Int) ret FrameCache {
   }
 }
 
-# A frame's planes in GPU memory
-func frameBytes(width: view Int, height: view Int, layout: view FrameLayout) ret Int {
+# A frame's planes in GPU memory (twice as many bytes deeper than 8 bits)
+func frameBytes(
+  width: view Int
+  height: view Int
+  layout: view FrameLayout
+  bitDepth: view Int = 8
+) ret Int {
+  var sample: Int = 1
+  if bitDepth > 8 {
+    sample = 2
+  }
   let chromaWidth: Int = (width + chromaWidthDivisorOf(layout: layout) - 1) / chromaWidthDivisorOf(
     layout: layout
   )
   let chromaHeight: Int = (height + chromaHeightDivisorOf(layout: layout) - 1) / chromaHeightDivisorOf(
     layout: layout
   )
-  ret width * height + 2 * chromaWidth * chromaHeight
+  ret (width * height + 2 * chromaWidth * chromaHeight) * sample
 }
 
 # The index of the cached frame, or -1
@@ -117,6 +135,7 @@ func makeSlot(
   width: view Int
   height: view Int
   layout: view FrameLayout
+  bitDepth: view Int
 ) ret Bool {
   let chromaWidth: Int = (width + chromaWidthDivisorOf(layout: layout) - 1) / chromaWidthDivisorOf(
     layout: layout
@@ -128,10 +147,15 @@ func makeSlot(
     var planeWidth: Int = width
     var planeHeight: Int = height
     var format: Int32 = WGPUTextureFormat_R8Unorm
+    if bitDepth > 8 {
+      format = WGPUTextureFormat_R16Uint
+    }
     if plane > 0 {
       planeWidth = chromaWidth
       planeHeight = chromaHeight
-      if layout is FrameLayout.nv12 {
+      if bitDepth > 8 {
+        format = WGPUTextureFormat_RG16Uint
+      } else if layout is FrameLayout.nv12 {
         format = WGPUTextureFormat_RG8Unorm
       }
     }
@@ -151,9 +175,14 @@ func makeSlot(
       ret false
     }
   }
+  # YuvPicture's parameters (48 bytes), or LinearPicture's (64) for a deep frame
+  var parameterSize: Int = 48
+  if bitDepth > 8 {
+    parameterSize = 64
+  }
   if let parameters: BufferId = createBuffer(
     resources: resources
-    size: 48
+    size: parameterSize
     usage: WGPUBufferUsage_Uniform + WGPUBufferUsage_CopyDst
   ) {
     entry.parameters = parameters
@@ -202,16 +231,17 @@ func evictionCandidate(
   ret found
 }
 
-# A free slot of this size and layout, or -1
+# A free slot of this size, layout and depth, or -1
 func freeSlotFor(
   this: view FrameCache
   width: view Int
   height: view Int
   layout: view FrameLayout
+  bitDepth: view Int
 ) ret Int {
   loop var i: Int = 0, i < this.frames.length(), ++i {
     if let entry: view CachedFrame = this.frames.viewAt(index: i) {
-      if entry.sourceNumber is 0 and entry.width is width and entry.height is height and entry.layout is layout {
+      if entry.sourceNumber is 0 and entry.width is width and entry.height is height and entry.layout is layout and entry.bitDepth is bitDepth {
         ret i
       }
     }
@@ -227,11 +257,12 @@ func releaseOtherFreeSlot(
   width: view Int
   height: view Int
   layout: view FrameLayout
+  bitDepth: view Int
 ) ret Bool {
   loop var i: Int = 0, i < this.frames.length(), ++i {
     var release: Bool = false
     if let entry: view CachedFrame = this.frames.viewAt(index: i) {
-      release = entry.sourceNumber is 0 and (entry.width is not width or entry.height is not height or entry.layout is not layout)
+      release = entry.sourceNumber is 0 and (entry.width is not width or entry.height is not height or entry.layout is not layout or entry.bitDepth is not bitDepth)
     }
     if release {
       if let entry: mod CachedFrame = this.frames.modAt(index: i) {
@@ -254,12 +285,23 @@ func slotFor(
   width: view Int
   height: view Int
   layout: view FrameLayout
+  bitDepth: view Int
   pinnedSource: view Int
   pinnedFrame: view Int
 ) ret Int {
-  let need: Int = frameBytes(width: width, height: height, layout: layout)
+  let need: Int = frameBytes(
+    width: width
+    height: height
+    layout: layout
+    bitDepth: bitDepth
+  )
   loop true {
-    let free: Int = this.freeSlotFor(width: width, height: height, layout: layout)
+    let free: Int = this.freeSlotFor(
+      width: width
+      height: height
+      layout: layout
+      bitDepth: bitDepth
+    )
     if free >= 0 {
       ret free
     }
@@ -271,6 +313,7 @@ func slotFor(
         width: width
         height: height
         layout: layout
+        bitDepth: bitDepth
       ) {
         releaseSlot(resources: resources, entry: entry)
         ret -1
@@ -278,6 +321,7 @@ func slotFor(
       entry.width = width
       entry.height = height
       entry.layout = layout
+      entry.bitDepth = bitDepth
       entry.bytes = need
       this.bytes = this.bytes + need
       this.mostBytes = max(a: this.mostBytes, b: this.bytes)
@@ -289,6 +333,7 @@ func slotFor(
       width: width
       height: height
       layout: layout
+      bitDepth: bitDepth
     ) {
       let victim: Int = this.evictionCandidate(pinnedSource: pinnedSource, pinnedFrame: pinnedFrame)
       if victim < 0 {
@@ -316,7 +361,15 @@ func storeFrame(
   pinnedSource: view Int
   pinnedFrame: view Int
 ) ret Bool {
-  if frame.handle is 0 or frame.layout is FrameLayout.unsupported or frame.layout is FrameLayout.biplanar422 or frame.bitDepth is not 8 {
+  if frame.handle is 0 or frame.layout is FrameLayout.unsupported {
+    ret false
+  }
+  # 8-bit: what YuvPicture's conversions read (not 4:2:2 in two planes); deeper: two planes
+  # (LinearPicture's linearTwoPlanes16)
+  if frame.bitDepth is 8 and frame.layout is FrameLayout.biplanar422 {
+    ret false
+  }
+  if frame.bitDepth > 8 and not supportsLinear(layout: frame.layout, bitDepth: frame.bitDepth) {
     ret false
   }
   if this.contains(sourceNumber: sourceNumber, frameIndex: frameIndex) {
@@ -327,6 +380,7 @@ func storeFrame(
     width: frame.width
     height: frame.height
     layout: frame.layout
+    bitDepth: frame.bitDepth
     pinnedSource: pinnedSource
     pinnedFrame: pinnedFrame
   )
@@ -349,17 +403,29 @@ func storeFrame(
         )
       }
     }
+    var parameters: List(UInt8) = parameterBytes(
+      matrix: effectiveMatrix(frame: frame)
+      fullRange: frame.fullRange
+      width: frame.width
+      height: frame.height
+      layout: frame.layout
+    )
+    if frame.bitDepth > 8 {
+      # its R'G'B' as it is (transfer 5, none): display-referred, as the 8-bit frames
+      parameters = linearParametersOf(
+        width: frame.width
+        height: frame.height
+        layout: frame.layout
+        bitDepth: frame.bitDepth
+        frame: frame
+        transfer: 5
+      )
+    }
     written = written and writeBuffer(
       resources: resources
       id: entry.parameters
       offset: 0
-      bytes: parameterBytes(
-        matrix: effectiveMatrix(frame: frame)
-        fullRange: frame.fullRange
-        width: frame.width
-        height: frame.height
-        layout: frame.layout
-      )
+      bytes: parameters
     )
     if written {
       entry.sourceNumber = sourceNumber

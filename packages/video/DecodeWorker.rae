@@ -67,13 +67,14 @@ func sendFrame(
 func decodeWorker(
   path: own String
   table: own List(VideoBackendChoice)
+  depth: own FrameDepth
   sourceNumber: own Int
   requests: own Channel(DecodeRequest)
   results: own Channel(DecodedFrame)
   running: own Atomic(Bool)
   generation: own Atomic(Int)
 ) ret Int {
-  var stream: FrameStream = openFrameStream(path: path, table: table)
+  var stream: FrameStream = openFrameStream(path: path, table: table, depth: depth)
   var sent: Int = 0
   loop running.load() {
     if requests.pending() is 0 {
