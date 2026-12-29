@@ -10,7 +10,7 @@ The design is [docs/design.md](docs/design.md); what lives here,
 
 ## Packages
 
-- `packages/video` (0.18.0): MP4 and MOV reading (`MediaReader`), decoding
+- `packages/video` (0.19.0): MP4 and MOV reading (`MediaReader`), decoding
   through VideoToolbox on Apple (H.264, HEVC, ProRes: `VideoDecoder`,
   `FrameStream`) or a registered backend, a frame on the GPU as RGBA
   (`YuvPicture`), 10-bit frames kept at their depth by the frame pipeline
@@ -19,7 +19,8 @@ The design is [docs/design.md](docs/design.md); what lives here,
   (`LinearPicture`), the frame pipeline (`FramePipeline`: decode-ahead on worker
   threads for several files, a GPU frame cache with a budget, scrubbing),
   thumbnails made on a worker thread (`Thumbnails`), encoding through
-  VideoToolbox (`VideoEncoder`: H.264, HEVC, ProRes), AAC through
+  VideoToolbox (`VideoEncoder`: H.264, HEVC, ProRes; HEVC Main 10 and ProRes 422 at 10
+  bits from a deep rgba16float picture, `tenBit`), AAC through
   AudioToolbox (`AacEncoder`) and MOV / MP4 writing (`MediaWriter`, its boxes from
   Rae's `media/Mp4Writer`), and a simple player on Rae's audio clock
   (`VideoPlayer`). It depends on Rae's `audio` package 0.32.0.
@@ -51,8 +52,8 @@ A program takes a package by git at a release tag:
 dep video: {
   git: "https://github.com/jonasmyoha/raeVideo.git"
   subdir: "packages/video"
-  version: "0.18.0"
-  hash: "git-tree:839c0dbbbbf43cadbcae822108555a86c07c192d"
+  version: "0.19.0"
+  hash: "git-tree:c7e08e2b235dc06384d776931ffa48bea7d9df0c"
 }
 dep ffmpeg: {
   git: "https://github.com/jonasmyoha/raeVideo.git"

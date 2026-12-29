@@ -178,6 +178,26 @@ func rae_video_vte_encode(
   time: Int
 ) unsafe extern("rae_video_vte_encode") ret Int
 
+# pixelFormat: 0 BGRA, 1 10-bit 4:2:0 in two planes ('x420'), 2 10-bit 4:2:2 ('x422')
+func rae_video_vte_open_format(
+  codec: Int
+  width: Int
+  height: Int
+  timescale: Int
+  bitRate: Int
+  qualityPercent: Int
+  keyframeInterval: Int
+  pixelFormat: Int
+) unsafe extern("rae_video_vte_open_format") ret Int
+
+# A 10-bit frame's two planes packed (video/VideoEncoder's rgbaTo10Bit.wgsl): luma rows, then
+# chroma rows
+func rae_video_vte_encode_planes(
+  encoder: Int
+  planes: Buffer(UInt8)
+  time: Int
+) unsafe extern("rae_video_vte_encode_planes") ret Int
+
 func rae_video_vte_finish(encoder: Int) unsafe extern("rae_video_vte_finish") ret Int
 
 func rae_video_vte_packet_count(encoder: Int) unsafe extern("rae_video_vte_packet_count") ret Int

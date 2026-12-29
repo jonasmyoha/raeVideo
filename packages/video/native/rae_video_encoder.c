@@ -44,6 +44,8 @@
   X(CoreVideo, CVPixelBufferUnlockBaseAddress)         \
   X(CoreVideo, CVPixelBufferGetBaseAddress)            \
   X(CoreVideo, CVPixelBufferGetBytesPerRow)            \
+  X(CoreVideo, CVPixelBufferGetBaseAddressOfPlane)     \
+  X(CoreVideo, CVPixelBufferGetBytesPerRowOfPlane)     \
   X(VideoToolbox, VTCompressionSessionCreate)          \
   X(VideoToolbox, VTCompressionSessionGetPixelBufferPool) \
   X(VideoToolbox, VTCompressionSessionEncodeFrame)     \
@@ -75,7 +77,8 @@
   X(VideoToolbox, CFStringRef, kVTCompressionPropertyKey_TransferFunction) \
   X(VideoToolbox, CFStringRef, kVTCompressionPropertyKey_YCbCrMatrix)     \
   X(VideoToolbox, CFStringRef, kVTProfileLevel_H264_High_AutoLevel)       \
-  X(VideoToolbox, CFStringRef, kVTProfileLevel_HEVC_Main_AutoLevel)
+  X(VideoToolbox, CFStringRef, kVTProfileLevel_HEVC_Main_AutoLevel)      \
+  X(VideoToolbox, CFStringRef, kVTProfileLevel_HEVC_Main10_AutoLevel)
 
 #define RAE_ENCODER_DECLARE_FUNCTION(library, name) static __typeof__(&name) e_##name;
 #define RAE_ENCODER_DECLARE_CONSTANT(library, type, name) static const type* k_##name;
@@ -127,6 +130,8 @@ typedef struct {
   int64_t width;
   int64_t height;
   int64_t timescale;
+  /* the pixel format it takes (32-bit BGRA, or 'x420' / 'x422') */
+  int32_t format;
   /* the packets VideoToolbox has handed out and the caller has not taken;
    * its callback runs on VideoToolbox's thread */
   pthread_mutex_t lock;
@@ -218,8 +223,11 @@ static void rae_encoder_set_number(RaeVideoEncoder* encoder, CFStringRef key, in
   e_CFRelease(number);
 }
 
-int64_t rae_video_vte_open(int64_t codec, int64_t width, int64_t height, int64_t timescale,
-                           int64_t bit_rate, int64_t quality_percent, int64_t keyframe_interval) {
+/* The session for frames of `pixel_format`: 32-bit BGRA, or 10-bit Y'CbCr in two planes
+ * ('x420' for HEVC Main 10, 'x422' for ProRes 422: 16-bit samples, the code in the top bits) */
+static int64_t rae_vte_open_format(int64_t codec, int64_t width, int64_t height, int64_t timescale,
+                                   int64_t bit_rate, int64_t quality_percent,
+                                   int64_t keyframe_interval, int32_t format) {
   if (!rae_encoder_ready()) return 0;
   RaeVideoEncoder* encoder = (RaeVideoEncoder*)calloc(1, sizeof(RaeVideoEncoder));
   if (!encoder) return 0;
@@ -227,10 +235,10 @@ int64_t rae_video_vte_open(int64_t codec, int64_t width, int64_t height, int64_t
   encoder->width = width;
   encoder->height = height;
   encoder->timescale = timescale;
-  /* the frames it is given: 32-bit BGRA, IOSurface-backed */
+  encoder->format = format;
+  /* the frames it is given, IOSurface-backed */
   CFMutableDictionaryRef attributes = e_CFDictionaryCreateMutable(
       NULL, 0, k_kCFTypeDictionaryKeyCallBacks, k_kCFTypeDictionaryValueCallBacks);
-  int32_t format = kCVPixelFormatType_32BGRA;
   int32_t w = (int32_t)width;
   int32_t h = (int32_t)height;
   CFNumberRef formatNumber = e_CFNumberCreate(NULL, kCFNumberSInt32Type, &format);
@@ -261,6 +269,9 @@ int64_t rae_video_vte_open(int64_t codec, int64_t width, int64_t height, int64_t
   if (codec == 'avc1') {
     e_VTSessionSetProperty(encoder->session, *k_kVTCompressionPropertyKey_ProfileLevel,
                            *k_kVTProfileLevel_H264_High_AutoLevel);
+  } else if (codec == 'hvc1' && format == 'x420') {
+    e_VTSessionSetProperty(encoder->session, *k_kVTCompressionPropertyKey_ProfileLevel,
+                           *k_kVTProfileLevel_HEVC_Main10_AutoLevel);
   } else if (codec == 'hvc1') {
     e_VTSessionSetProperty(encoder->session, *k_kVTCompressionPropertyKey_ProfileLevel,
                            *k_kVTProfileLevel_HEVC_Main_AutoLevel);
@@ -283,6 +294,59 @@ int64_t rae_video_vte_open(int64_t codec, int64_t width, int64_t height, int64_t
   e_VTSessionSetProperty(encoder->session, *k_kVTCompressionPropertyKey_YCbCrMatrix,
                          *k_kCVImageBufferYCbCrMatrix_ITU_R_709_2);
   return (int64_t)(intptr_t)encoder;
+}
+
+int64_t rae_video_vte_open(int64_t codec, int64_t width, int64_t height, int64_t timescale,
+                           int64_t bit_rate, int64_t quality_percent, int64_t keyframe_interval) {
+  return rae_vte_open_format(codec, width, height, timescale, bit_rate, quality_percent,
+                             keyframe_interval, kCVPixelFormatType_32BGRA);
+}
+
+/* pixel_format: 0 BGRA, 1 10-bit 4:2:0 ('x420'), 2 10-bit 4:2:2 ('x422') */
+int64_t rae_video_vte_open_format(int64_t codec, int64_t width, int64_t height, int64_t timescale,
+                                  int64_t bit_rate, int64_t quality_percent,
+                                  int64_t keyframe_interval, int64_t pixel_format) {
+  int32_t format = kCVPixelFormatType_32BGRA;
+  if (pixel_format == 1) format = 'x420';
+  if (pixel_format == 2) format = 'x422';
+  return rae_vte_open_format(codec, width, height, timescale, bit_rate, quality_percent,
+                             keyframe_interval, format);
+}
+
+/* A 10-bit frame in two planes, packed: the luma rows (width 16-bit samples each), then the
+ * chroma rows (chroma width Cb, Cr pairs each; half as many rows for 4:2:0) */
+int64_t rae_video_vte_encode_planes(int64_t handle, uint8_t* planes, int64_t time) {
+  RaeVideoEncoder* encoder = (RaeVideoEncoder*)(intptr_t)handle;
+  if (!encoder || !planes) return -1;
+  if (encoder->format != 'x420' && encoder->format != 'x422') return -3;
+  CVPixelBufferPoolRef pool = e_VTCompressionSessionGetPixelBufferPool(encoder->session);
+  CVPixelBufferRef buffer = NULL;
+  if (!pool || e_CVPixelBufferPoolCreatePixelBuffer(NULL, pool, &buffer) != kCVReturnSuccess || !buffer) {
+    return -2;
+  }
+  int64_t chroma_width = (encoder->width + 1) / 2;
+  int64_t chroma_height = encoder->format == 'x420' ? (encoder->height + 1) / 2 : encoder->height;
+  e_CVPixelBufferLockBaseAddress(buffer, 0);
+  uint8_t* luma = (uint8_t*)e_CVPixelBufferGetBaseAddressOfPlane(buffer, 0);
+  size_t luma_stride = e_CVPixelBufferGetBytesPerRowOfPlane(buffer, 0);
+  size_t luma_row = (size_t)encoder->width * 2;
+  for (int64_t row = 0; row < encoder->height; row++) {
+    memcpy(luma + (size_t)row * luma_stride, planes + row * (int64_t)luma_row, luma_row);
+  }
+  const uint8_t* chroma_source = planes + encoder->height * (int64_t)luma_row;
+  uint8_t* chroma = (uint8_t*)e_CVPixelBufferGetBaseAddressOfPlane(buffer, 1);
+  size_t chroma_stride = e_CVPixelBufferGetBytesPerRowOfPlane(buffer, 1);
+  size_t chroma_row = (size_t)chroma_width * 4;
+  for (int64_t row = 0; row < chroma_height; row++) {
+    memcpy(chroma + (size_t)row * chroma_stride, chroma_source + row * (int64_t)chroma_row, chroma_row);
+  }
+  e_CVPixelBufferUnlockBaseAddress(buffer, 0);
+  CMTime presentation = {time, (int32_t)encoder->timescale, kCMTimeFlags_Valid, 0};
+  CMTime none = {0, 0, 0, 0};
+  OSStatus status = e_VTCompressionSessionEncodeFrame(encoder->session, buffer, presentation, none,
+                                                      NULL, NULL, NULL);
+  e_CFRelease(buffer);
+  return status == noErr ? 0 : (int64_t)status;
 }
 
 int64_t rae_video_vte_encode(int64_t handle, uint8_t* bgra, int64_t bytes_per_row, int64_t time) {
@@ -411,6 +475,17 @@ int64_t rae_video_vte_open(int64_t codec, int64_t width, int64_t height, int64_t
 }
 int64_t rae_video_vte_encode(int64_t handle, uint8_t* bgra, int64_t bytes_per_row, int64_t time) {
   (void)handle; (void)bgra; (void)bytes_per_row; (void)time;
+  return -1;
+}
+int64_t rae_video_vte_open_format(int64_t codec, int64_t width, int64_t height, int64_t timescale,
+                                  int64_t bit_rate, int64_t quality_percent,
+                                  int64_t keyframe_interval, int64_t pixel_format) {
+  (void)codec; (void)width; (void)height; (void)timescale; (void)bit_rate; (void)quality_percent;
+  (void)keyframe_interval; (void)pixel_format;
+  return 0;
+}
+int64_t rae_video_vte_encode_planes(int64_t handle, uint8_t* planes, int64_t time) {
+  (void)handle; (void)planes; (void)time;
   return -1;
 }
 int64_t rae_video_vte_finish(int64_t handle) { (void)handle; return -1; }

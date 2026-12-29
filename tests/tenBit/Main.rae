@@ -1,0 +1,282 @@
+# 10-bit export (video/VideoEncoder `tenBit`, docs/design.md §6.4): the 10-bit HEVC ramp
+# (tests/media/ramp10Hevc.mp4: in frame 0 a luma code a column, 0 to 1023, full range) decoded at
+# its depth, shown into a deep output (rgba16float display R'G'B', video/FramePipeline), and
+# encoded from that texture at 10 bits through VideoToolbox as HEVC Main 10 and as ProRes 422
+# (BT.709, limited range), written, and read back with this package's own reader and decoder
+# at its depth:
+#
+# - the file's frames are 10-bit (the decoder's bitDepth);
+# - along the ramp's row more than 800 distinct luma codes come out, of the 877 of limited range
+#   (64 to 940; both codecs are lossy, so neighbouring codes merge here and there), where an
+#   8-bit file has at most 220 in that range;
+# - the same ramp encoded at 8 bits (an rgba8 picture, as before) keeps at most 256.
+#
+# The files stay in build/tenBit for tools/checkWrittenFiles.sh (ffprobe's pixel format).
+import Math
+open Sys
+open gpu/GpuIds
+open gpu/GpuLifetime
+open gpu/GpuResources
+open video/FramePipeline
+open video/FrameStream
+open video/MediaWriter
+open video/VideoBackends
+open video/VideoDecoder
+open video/VideoEncoder
+open video/YuvPicture
+open webgpu/Context
+
+const rampPath: String = "tests/media/ramp10Hevc.mp4"
+
+const rampWidth: Int = 1280
+
+const rampHeight: Int = 720
+
+# Frame 0 of the ramp shown into `output` (deep or not); false when it did not show
+func showRamp(
+  resources: mod GpuResources
+  output: view FrameOutput
+  pipeline: mod FramePipeline
+  source: view Int
+) ret Bool {
+  loop var tries: Int = 0, tries < 5000 and not pipeline.isCached(
+    sourceNumber: source
+    frameIndex: 0
+  ), ++tries {
+    pipeline.prefetch(sourceNumber: source, first: 0, last: 0)
+    let unusedArrived: Bool = pipeline.uploadDecoded(resources: resources, maxUploads: 8)
+    sleep(ms: 1)
+  }
+  var shown: Bool = false
+  if var recording: Recording = beginRecording(resources: resources) {
+    shown = pipeline.recordShow(
+      resources: resources
+      recording: recording
+      output: output
+      sourceNumber: source
+      frameIndex: 0
+    )
+    if let submission: SubmissionId = submit(resources: resources, recording: recording) {
+      shown = awaitSubmission(resources: resources, id: submission) and shown
+    }
+  }
+  ret shown
+}
+
+# The texture encoded four times (frames 1001 apart) as `codec` into `path` (a MOV)
+func writeFile(
+  resources: mod GpuResources
+  texture: view TextureId
+  codec: view VideoCodec
+  tenBit: view Bool
+  path: view String
+) ret String {
+  var encoder: VideoEncoder = openVideoEncoder(
+    resources: resources
+    settings: {
+      codec: codec
+      width: rampWidth
+      height: rampHeight
+      timescale: 30000
+      bitRate: 80000000
+      quality: 0
+      keyframeInterval: 0
+      tenBit: tenBit
+    }
+    table: defaultEncoderBackends()
+  )
+  if encoder.error.length() > 0 {
+    ret "the encoder: {encoder.error}"
+  }
+  var writer: MediaWriter = openMediaWriter(path: path, container: ContainerKind.mov)
+  let video: Int = writer.addVideoTrack(
+    codec: codecFourCharacters(codec: codec)
+    width: rampWidth
+    height: rampHeight
+    timescale: 30000
+  )
+  loop var frameIndex: Int = 0, frameIndex < 4, ++frameIndex {
+    if not encoder.encodeTexture(resources: resources, texture: texture, time: frameIndex * 1001) {
+      ret "frame {frameIndex}: {encoder.error}"
+    }
+    loop let packet: view EncodedPacket in encoder.takePackets() {
+      let unusedWrote: Bool = writer.writePacket(
+        trackIndex: video
+        bytes: packet.bytes
+        time: packet.time
+        decodeTime: packet.decodeTime
+        duration: 1001
+        keyframe: packet.keyframe
+      )
+    }
+  }
+  if not encoder.finish() {
+    ret "the encoder failed at the end"
+  }
+  loop let packet: view EncodedPacket in encoder.takePackets() {
+    let unusedWrote: Bool = writer.writePacket(
+      trackIndex: video
+      bytes: packet.bytes
+      time: packet.time
+      decodeTime: packet.decodeTime
+      duration: 1001
+      keyframe: packet.keyframe
+    )
+  }
+  writer.setTrackConfig(trackIndex: video, config: encoder.codecConfig())
+  let written: Bool = writer.finish()
+  encoder.close(resources: resources)
+  if not written {
+    ret "writing: {writer.error}"
+  }
+  ret ""
+}
+
+# The written file's frame 0 at its depth: its depth, and the distinct luma codes along the
+# ramp's row (rising or not)
+type ReadBack {
+  bitDepth: Int = 0
+  codes: Int = 0
+  rising: Bool = false
+}
+
+func readBack(path: view String) ret ReadBack {
+  var result: ReadBack = {}
+  var stream: FrameStream = openFrameStream(
+    path: path
+    table: defaultVideoBackends()
+    depth: FrameDepth.source
+  )
+  if stream.error.length() > 0 {
+    log("  {path}: {stream.error}")
+    ret result
+  }
+  var frame: VideoFrame = stream.takeFrame(frameIndex: 0)
+  result.bitDepth = frame.bitDepth
+  let luma: List(UInt8) = frame.copyPlane(plane: 0)
+  let y: Int = rampHeight * 5 / 8
+  var last: Int = -1
+  var rising: Bool = true
+  loop var i: Int = 0, i < 1024, ++i {
+    let index: Int = y * rampWidth + 128 + i
+    var code: Int = luma.copyAtDefault(index: index) as Int
+    if frame.bitDepth > 8 {
+      let low: Int = luma.copyAtDefault(index: index * 2) as Int
+      let high: Int = luma.copyAtDefault(index: index * 2 + 1) as Int
+      code = (low + high * 256) shr (16 - frame.bitDepth)
+    }
+    if code is not last {
+      result.codes = result.codes + 1
+    }
+    rising = rising and code >= last
+    last = code
+  }
+  result.rising = rising
+  releaseFrame(frame: frame)
+  stream.close()
+  ret result
+}
+
+func main() ret Int {
+  var ready: Int = 0
+  unsafe {
+    ready = webgpuBootstrap()
+  }
+  if ready is not 1 {
+    log("SKIP: no GPU")
+    ret 0
+  }
+  let unusedBuild: Bool = makeDir(path: "build")
+  let unusedFolder: Bool = makeDir(path: "build/tenBit")
+  var issuer: IdIssuer = IdIssuer.create()
+  if var resources: GpuResources = GpuResources.create(issuer: issuer, capacity: 64) {
+    var ok: Bool = true
+    var pipeline: FramePipeline = createFramePipeline(budgetBytes: 64 * 1024 * 1024)
+    let source: Int = pipeline.addSource(
+      path: rampPath
+      table: defaultVideoBackends()
+      depth: FrameDepth.source
+    )
+    if let deep: FrameOutput = createFrameOutput(
+      resources: resources
+      width: rampWidth
+      height: rampHeight
+      deep: true
+    ) {
+      if let eight: FrameOutput = createFrameOutput(
+        resources: resources
+        width: rampWidth
+        height: rampHeight
+      ) {
+        let shownDeep: Bool = showRamp(
+          resources: resources
+          output: deep
+          pipeline: pipeline
+          source: source
+        )
+        let shownEight: Bool = showRamp(
+          resources: resources
+          output: eight
+          pipeline: pipeline
+          source: source
+        )
+        if not shownDeep or not shownEight {
+          log("FAIL: the ramp did not show")
+          ret 1
+        }
+        loop let codec: VideoCodec in List(VideoCodec) { VideoCodec.hevc, VideoCodec.prores422 } {
+          var name: String = "hevc10.mov"
+          if codec is VideoCodec.prores422 {
+            name = "prores422_10.mov"
+          }
+          let path: String = "build/tenBit/{name}"
+          let error: String = writeFile(
+            resources: resources
+            texture: deep.picture
+            codec: codec
+            tenBit: true
+            path: path
+          )
+          if error is not "" {
+            log("FAIL: {name}: {error}")
+            ok = false
+          } else {
+            let back: ReadBack = readBack(path: path)
+            let fileOk: Bool = back.bitDepth is 10 and back.codes > 800
+            log(
+              "{name} at 10 bits: read back {back.bitDepth}-bit, more than 800 distinct luma codes along the ramp (of 877 in limited range): {back.codes > 800}"
+            )
+            ok = ok and fileOk
+          }
+        }
+        let eightPath: String = "build/tenBit/hevc8.mov"
+        let eightError: String = writeFile(
+          resources: resources
+          texture: eight.picture
+          codec: VideoCodec.hevc
+          tenBit: false
+          path: eightPath
+        )
+        if eightError is not "" {
+          log("FAIL: hevc8.mov: {eightError}")
+          ok = false
+        } else {
+          let back: ReadBack = readBack(path: eightPath)
+          log(
+            "the same ramp at 8 bits (hevc8.mov): {back.codes} distinct luma codes (at most 256 {back.codes <= 256})"
+          )
+          ok = ok and back.codes <= 256
+        }
+      }
+    }
+    pipeline.close(resources: resources)
+    if not ok {
+      log("FAIL")
+      ret 1
+    }
+    log("done")
+    ret 0
+  }
+  log("FAIL: no GPU resources")
+  ret 1
+}

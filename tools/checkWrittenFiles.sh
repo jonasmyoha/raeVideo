@@ -46,5 +46,13 @@ if [ -f build/writer/aacTone.mp4 ]; then
     failed=1
   }
 fi
+# the 10-bit export (tests/tenBit): ffprobe reads the files at 10 bits
+check_format() {
+  [ -f "$1" ] || return 0
+  format=$(ffprobe -v error -select_streams v:0 -show_entries stream=pix_fmt -of csv=p=0 "$1")
+  [ "$format" = "$2" ] || { echo "FAIL: ffprobe says $1 is $format, not $2"; failed=1; }
+}
+check_format build/tenBit/hevc10.mov yuv420p10le
+check_format build/tenBit/prores422_10.mov yuv422p10le
 [ "$failed" -eq 0 ] && echo "ffprobe, ffmpeg and AVFoundation read every written file; the PCM is exact"
 exit "$failed"

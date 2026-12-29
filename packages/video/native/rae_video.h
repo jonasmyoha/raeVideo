@@ -85,6 +85,11 @@ int64_t rae_video_vte_open(int64_t codec, int64_t width, int64_t height, int64_t
                            int64_t bit_rate, int64_t quality_percent, int64_t keyframe_interval);
 /* One frame, shown at `time` (0, or a negative error) */
 int64_t rae_video_vte_encode(int64_t encoder, uint8_t* bgra, int64_t bytes_per_row, int64_t time);
+/* 10-bit frames: pixel_format 1 'x420' (HEVC Main 10), 2 'x422' (ProRes 422); the planes packed */
+int64_t rae_video_vte_open_format(int64_t codec, int64_t width, int64_t height, int64_t timescale,
+                                  int64_t bit_rate, int64_t quality_percent,
+                                  int64_t keyframe_interval, int64_t pixel_format);
+int64_t rae_video_vte_encode_planes(int64_t encoder, uint8_t* planes, int64_t time);
 /* Waits until every frame given has come out */
 int64_t rae_video_vte_finish(int64_t encoder);
 /* The encoded packets waiting: how many; the oldest one's size, time, decode

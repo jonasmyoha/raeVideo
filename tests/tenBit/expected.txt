@@ -1,0 +1,4 @@
+hevc10.mov at 10 bits: read back 10-bit, more than 800 distinct luma codes along the ramp (of 877 in limited range): true
+prores422_10.mov at 10 bits: read back 10-bit, more than 800 distinct luma codes along the ramp (of 877 in limited range): true
+the same ramp at 8 bits (hevc8.mov): 220 distinct luma codes (at most 256 true)
+done

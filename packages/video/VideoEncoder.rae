@@ -12,7 +12,10 @@
 #     encoder.close(resources:)
 #
 # A frame goes from an RGBA texture (rgba8unorm, R'G'B' as YuvPicture gives it)
-# to the encoder by a readback. For VideoToolbox a compute pass
+# to the encoder by a readback. With `tenBit` (HEVC Main 10, ProRes 422: 10 bits
+# a sample) the texture is a deep one (rgba16float, display R'G'B') and the pass
+# (rgbaTo10Bit.wgsl) packs it as 10-bit Y'CbCr in two planes of 16-bit samples,
+# which VideoToolbox takes as 'x420' (HEVC) or 'x422' (ProRes 422). For VideoToolbox a compute pass
 # (rgbaToBgra.wgsl) packs it as 32-bit BGRA, the C glue copies it into an
 # IOSurface-backed pixel buffer of the session's pool, and VideoToolbox converts
 # to the codec's Y'CbCr with BT.709 tags. For a registered encoder the pass
@@ -71,6 +74,9 @@ type EncoderSettings {
   quality: Int
   # the most frames between keyframes (0: the codec's own)
   keyframeInterval: Int
+  # 10 bits a sample (HEVC Main 10, the ProRes 422 family; VideoToolbox): the frame given is
+  # display R'G'B' in a deep texture (rgba16float)
+  tenBit: Bool = false
 }
 
 type EncodedPacket {
@@ -98,6 +104,8 @@ type VideoEncoder {
   # what the GPU pass makes: BGRA (VideoToolbox) or 8-bit planar Y'CbCr in
   # this layout (a registered encoder)
   planar: Bool
+  # 10-bit Y'CbCr in two planes for VideoToolbox ('x420' or 'x422', inputLayout says which)
+  tenBit: Bool = false
   inputLayout: FrameLayout
   inputBytes: Int
   # the GPU side: the converted frame, its readback, the pass
@@ -246,7 +254,18 @@ func openBackend(this: mod VideoEncoder, table: view List(EncoderBackend)) ret B
   loop let backend: view EncoderBackend in table {
     if this.handle is 0 and backend.codec is settings.codec {
       unsafe {
-        if backend.kind is VideoBackend.videoToolbox {
+        if backend.kind is VideoBackend.videoToolbox and settings.tenBit {
+          this.handle = rae_video_vte_open_format(
+            codec: fourCharacterCode(text: codecFourCharacters(codec: settings.codec))
+            width: settings.width
+            height: settings.height
+            timescale: settings.timescale
+            bitRate: settings.bitRate
+            qualityPercent: settings.quality
+            keyframeInterval: settings.keyframeInterval
+            pixelFormat: tenBitFormat(codec: settings.codec)
+          )
+        } else if backend.kind is VideoBackend.videoToolbox {
           this.handle = rae_video_vte_open(
             codec: fourCharacterCode(text: codecFourCharacters(codec: settings.codec))
             width: settings.width
@@ -280,12 +299,28 @@ func openBackend(this: mod VideoEncoder, table: view List(EncoderBackend)) ret B
   ret this.handle is not 0
 }
 
+# The 10-bit pixel format a codec takes (rae_video_vte_open_format: 1 'x420', 2 'x422'), 0 for a
+# codec that is not written at 10 bits here
+func tenBitFormat(codec: view VideoCodec) ret Int {
+  if codec is VideoCodec.hevc {
+    ret 1
+  }
+  if codec is VideoCodec.prores422Proxy or codec is VideoCodec.prores422Lt or codec is VideoCodec.prores422 or codec is VideoCodec.prores422Hq {
+    ret 2
+  }
+  ret 0
+}
+
 func openVideoEncoder(
   resources: mod GpuResources
   settings: view EncoderSettings
   table: view List(EncoderBackend)
 ) ret VideoEncoder {
   var encoder: VideoEncoder = noVideoEncoder(settings: settings)
+  if settings.tenBit and (tenBitFormat(codec: settings.codec) is 0 or settings.width % 2 is not 0) {
+    encoder.error = "10 bits are written for HEVC and ProRes 422 at an even width only"
+    ret encoder
+  }
   if not encoder.openBackend(table: table) {
     ret encoder
   }
@@ -321,6 +356,28 @@ func openVideoEncoder(
     addWord(bytes: sizeWords, word: 0)
     addWord(bytes: sizeWords, word: 0)
     conversion = shader(files: ["lib/gpu/computeBounds.wgsl", "rgbaToPlanar.wgsl"])
+  } else if settings.tenBit {
+    # two planes of 16-bit samples: luma, then Cb Cr pairs (4:2:0 for HEVC, 4:2:2 for ProRes)
+    encoder.tenBit = true
+    encoder.inputLayout = FrameLayout.nv12
+    var rows: Int = 2
+    if tenBitFormat(codec: settings.codec) is 2 {
+      encoder.inputLayout = FrameLayout.biplanar422
+      rows = 1
+    }
+    let chromaWidth: Int = (settings.width + 1) / 2
+    let chromaHeight: Int = (settings.height + rows - 1) / rows
+    encoder.inputBytes = settings.width * settings.height * 2 + chromaWidth * chromaHeight * 4
+    size = encoder.inputBytes
+    addWord(bytes: sizeWords, word: settings.width)
+    addWord(bytes: sizeWords, word: settings.height)
+    addWord(bytes: sizeWords, word: chromaWidth)
+    addWord(bytes: sizeWords, word: chromaHeight)
+    addWord(bytes: sizeWords, word: rows)
+    addWord(bytes: sizeWords, word: 0)
+    addWord(bytes: sizeWords, word: 0)
+    addWord(bytes: sizeWords, word: 0)
+    conversion = shader(files: ["lib/gpu/computeBounds.wgsl", "rgbaTo10Bit.wgsl"])
   } else {
     encoder.inputBytes = size
     addWord(bytes: sizeWords, word: settings.width)
@@ -379,7 +436,7 @@ func openVideoEncoder(
 # The number of invocations of the pass: a pixel each (BGRA), a 4-byte word
 # each (planar)
 func passCount(this: view VideoEncoder) ret Int {
-  if this.planar {
+  if this.planar or this.tenBit {
     ret (this.inputBytes + 3) / 4
   }
   ret this.settings.width * this.settings.height
@@ -486,7 +543,13 @@ func encodeTexture(
   let copied: Int = nowNs()
   var result: Int = 0
   unsafe {
-    if this.kind is VideoBackend.videoToolbox {
+    if this.tenBit {
+      result = rae_video_vte_encode_planes(
+        encoder: this.handle
+        planes: this.pixels.data
+        time: time
+      )
+    } else if this.kind is VideoBackend.videoToolbox {
       result = rae_video_vte_encode(
         encoder: this.handle
         bgra: this.pixels.data
