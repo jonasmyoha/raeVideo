@@ -10,7 +10,7 @@ The design is [docs/design.md](docs/design.md); what lives here,
 
 ## Packages
 
-- `packages/video` (0.19.0): MP4 and MOV reading (`MediaReader`), decoding
+- `packages/video` (0.19.1): MP4 and MOV reading (`MediaReader`), decoding
   through VideoToolbox on Apple (H.264, HEVC, ProRes: `VideoDecoder`,
   `FrameStream`) or a registered backend, a frame on the GPU as RGBA
   (`YuvPicture`), 10-bit frames kept at their depth by the frame pipeline
@@ -23,8 +23,8 @@ The design is [docs/design.md](docs/design.md); what lives here,
   bits from a deep rgba16float picture, `tenBit`), AAC through
   AudioToolbox (`AacEncoder`) and MOV / MP4 writing (`MediaWriter`, its boxes from
   Rae's `media/Mp4Writer`), and a simple player on Rae's audio clock
-  (`VideoPlayer`). It depends on Rae's `audio` package 0.32.0.
-- `packages/ffmpeg` (0.12.2): FFmpeg 9.1, built LGPL-only from its pinned
+  (`VideoPlayer`). It depends on Rae's `audio` package 0.33.1.
+- `packages/ffmpeg` (0.13.0): FFmpeg 9.1, built LGPL-only from its pinned
   tarball the first time a program uses the package, loaded at run time, as
   one more decoder of the video package (DNxHD/DNxHR, VP8, VP9, FFV1, ProRes):
   `addFfmpegBackend(table:)`, and encoder (DNxHR LB and HQ, FFV1; on one thread per core):
@@ -52,14 +52,14 @@ A program takes a package by git at a release tag:
 dep video: {
   git: "https://github.com/jonasmyoha/raeVideo.git"
   subdir: "packages/video"
-  version: "0.19.0"
-  hash: "git-tree:c7e08e2b235dc06384d776931ffa48bea7d9df0c"
+  version: "0.19.1"
+  hash: "git-tree:22ed7fdf287651f34dfe7c4fe3444b8827a08cff"
 }
 dep ffmpeg: {
   git: "https://github.com/jonasmyoha/raeVideo.git"
   subdir: "packages/ffmpeg"
-  version: "0.12.2"
-  hash: "git-tree:5dc863000ca903ae4c6044c3e1d5223ede39bd33"
+  version: "0.13.0"
+  hash: "git-tree:2179819beafef978ff0fa8b915cba19672a018d8"
 }
 ```
 
