@@ -5,6 +5,7 @@
  * reason: H.264, HEVC and ProRes are the platform's to encode (docs/design.md
  * §3.1). Which codec, which settings and what is done with the packets are Rae
  * (video/VideoEncoder). Loaded at run time, like the decoder. */
+#include "rae_video_windows.h"
 #include "rae_video.h"
 
 #include <stdint.h>

@@ -3,6 +3,7 @@
  * (docs/design.md §3.1: the platform carries the patent licenses, and no
  * permissive decoder exists). Each function makes one platform call or one
  * small group of them that only makes sense together; the policy is Rae. */
+#include "rae_video_windows.h"
 #include "rae_video.h"
 
 #include <errno.h>

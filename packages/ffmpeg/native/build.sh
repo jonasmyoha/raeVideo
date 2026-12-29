@@ -23,7 +23,8 @@
 #   5. Writes BUNDLE: the files a program that ships must carry, one per line, each a path
 #      in $RAE_PACKAGE_INSTALL then where it goes in a macOS app (tools/bundleFfmpeg.sh).
 #
-# macOS first (Linux builds the same way, untested). Never iOS: an LGPL library inside an
+# macOS first (Linux builds the same way, untested). Windows gets no FFmpeg yet, only the
+# answer that it is not available (rae_ffmpeg_none.c). Never iOS: an LGPL library inside an
 # App Store app is not what this package offers (docs/design.md §4).
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -47,6 +48,17 @@ COMPONENTS=(
 case "$(uname -s)" in
   Darwin) libraryEnding="dylib" ;;
   Linux) libraryEnding="so" ;;
+  MINGW*|MSYS*|CLANG*|UCRT*)
+    rm -rf "${INSTALL:?}"
+    mkdir -p "$INSTALL/include" "$INSTALL/lib"
+    cp "$HERE/rae_ffmpeg.h" "$INSTALL/include/"
+    objs="$(mktemp -d)"
+    cc -O2 -DNDEBUG -I"$HERE" -c "$HERE/rae_ffmpeg_none.c" -o "$objs/rae_ffmpeg_none.o"
+    ar rcs "$INSTALL/lib/libraeffmpeg.a" "$objs"/*.o
+    rm -rf "${objs:?}"
+    echo "ffmpeg: not built on Windows yet; programs run without its codecs"
+    exit 0
+    ;;
   *) echo "ffmpeg: this package builds on macOS (and Linux), not on $(uname -s)" >&2; exit 1 ;;
 esac
 start=$(date +%s)
