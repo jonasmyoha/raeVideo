@@ -291,3 +291,59 @@ What it says:
 - **The planar pass is 3.2 ms, against 1.1 ms for BGRA**, although it writes
   less. It packs a 4-byte word per invocation, reading 4 to 8 texels for it;
   that is the next thing to look at if the planar export matters.
+
+## 4K on Windows through FFmpeg: the graphics card and the CPU — 2026-12-29
+
+What it measures: the two checks above with packages/ffmpeg's decoders (video 0.20.0, ffmpeg
+0.14.0), H.264 and HEVC on the graphics card, then the same files with `RAE_CHECK_CPU=1`, which
+keeps them off it.
+
+    ./rae run checks/copyPath4k/Main.rae -- h264.mp4 hevc10.mp4
+    ./rae run checks/pipeline4k/Main.rae -- h264.mp4
+
+The files: 3840x2160 at 60 fps, 600 frames, 60 Mbit/s, moving test picture with noise: H.264, and
+HEVC with 10 bits (rounded to 8 here). They are not in the repository (75 MB each). Windows 11,
+RTX 3060 (PCIe 3.0), Core i7-4771 (4 cores, 8 threads, 2013), 60 Hz display.
+
+One frame at a time, all on one thread, mean / p95 / largest in ms:
+
+| file | step | graphics card | CPU |
+|---|---|---|---|
+| H.264 | decode, with the copy to memory | 3.18 / 3.57 / 9.17 | 0.77 / 3.53 / 34.52 |
+| H.264 | upload | 2.67 / 2.99 / 4.12 | 3.77 / 5.92 / 14.29 |
+| H.264 | total per frame | 6.02 / 6.60 / 11.89 | 4.83 / 9.39 / 37.24 |
+| HEVC 10-bit | decode, with the copy to memory | 4.81 / 5.98 / 12.74 | 8.27 / 9.44 / 61.44 |
+| HEVC 10-bit | upload | 2.76 / 3.13 / 4.24 | 3.19 / 4.55 / 5.54 |
+| HEVC 10-bit | total per frame | 7.72 / 9.19 / 15.67 | 11.65 / 13.56 / 64.10 |
+
+(The CPU's decode is the time the caller waits: seven more threads work meanwhile, which is all of
+this processor. The card's leaves them free.)
+
+Played from the frame pipeline against the clock, files without sound, two runs each:
+
+| file | graphics card: shown, skipped, late | CPU: shown, skipped, late |
+|---|---|---|
+| H.264 | 600, 0, 0 and 600, 0, 0 | 600, 0, 0 and 575, 25, 0 |
+| HEVC 10-bit | 600, 0, 0 and 600, 0, 0 | 598, 2, 0 and 581, 19, 1 |
+
+An earlier run of H.264 on the card skipped 56 frames: its loop was woken 20 to 60 ms late all
+along, with 11 or more frames decoded and waiting, so it was the PC and not the decoder.
+
+`examples/simplePlayer` in a window, on the card, two runs each: 600 of 600 frames, none dropped;
+work per refresh 6.0 ms (p95 7.1) for H.264, 7.1 ms (p95 7.7) for HEVC.
+Two windows playing five minutes each at the same time (H.264, HEVC 10-bit): their memory stood at
+594 and 641 MB from the second minute to the end. Two at once is more than this PC plays smoothly:
+they dropped 5 and 7% of their frames.
+
+What it took:
+
+- **Not waiting for the card.** Copying each frame at once (`av_hwframe_transfer_data`) waits for
+  its decode every time: 14.1 ms a frame for H.264 and 24.0 for HEVC, slower than the CPU. Asking
+  for the copy right after the decode and reading it two frames later gives the numbers above
+  (`rae_ffmpeg_card.h`).
+- **Frame memory used again** (a pool), and the rounding from 10 bits written so that the compiler
+  does many samples at a time: that alone was 15 ms a frame before.
+
+With an AAC sound track, 10 to 20 frames are skipped in the first 0.2 s: Rae's audio package has no
+AAC decoder on Windows yet, and finding that out takes about 150 ms of the main thread as play
+starts. The file then plays without sound.

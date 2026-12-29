@@ -10,7 +10,7 @@ The design is [docs/design.md](docs/design.md); what lives here,
 
 ## Packages
 
-- `packages/video` (0.19.2): MP4 and MOV reading (`MediaReader`), decoding
+- `packages/video` (0.20.0): MP4 and MOV reading (`MediaReader`), decoding
   through VideoToolbox on Apple (H.264, HEVC, ProRes: `VideoDecoder`,
   `FrameStream`) or a registered backend, a frame on the GPU as RGBA
   (`YuvPicture`), 10-bit frames kept at their depth by the frame pipeline
@@ -24,7 +24,7 @@ The design is [docs/design.md](docs/design.md); what lives here,
   AudioToolbox (`AacEncoder`) and MOV / MP4 writing (`MediaWriter`, its boxes from
   Rae's `media/Mp4Writer`), and a simple player on Rae's audio clock
   (`VideoPlayer`). It depends on Rae's `audio` package 0.33.1.
-- `packages/ffmpeg` (0.13.1): FFmpeg 9.1, built LGPL-only from its pinned
+- `packages/ffmpeg` (0.14.0): FFmpeg 9.1, built LGPL-only from its pinned
   tarball the first time a program uses the package, loaded at run time, as
   one more decoder of the video package (DNxHD/DNxHR, VP8, VP9, FFV1, ProRes):
   `addFfmpegBackend(table:)`, and encoder (DNxHR LB and HQ, FFV1; on one thread per core):
@@ -33,7 +33,10 @@ The design is [docs/design.md](docs/design.md); what lives here,
   (`packages/ffmpeg/legal/NOTICE.md`): `packages/ffmpeg/tools/bundleFfmpeg.sh`
   puts them in a macOS app, whose `Contents/Frameworks` the glue loads from
   first, and `checkFfmpegInApp.sh` checks the app (no GPL or nonfree, shared,
-  separate files). macOS; never iOS.
+  separate files). macOS and Windows; never iOS. On Windows it decodes H.264 and
+  HEVC too, on the graphics card first and on the CPU when the card does not take
+  the file (`VideoDecoder.isOnGraphicsCard`); it builds with MSYS2's CLANG64 and
+  its nasm (`pacman -S mingw-w64-clang-x86_64-nasm`).
 
 ## Examples
 
@@ -52,14 +55,14 @@ A program takes a package by git at a release tag:
 dep video: {
   git: "https://github.com/jonasmyoha/raeVideo.git"
   subdir: "packages/video"
-  version: "0.19.2"
-  hash: "git-tree:ea2d57a8bd570891dde0a2ce92ee9340490f5835"
+  version: "0.20.0"
+  hash: "git-tree:2054c934ea9dd0395ca096fc98c6ac0883cf1655"
 }
 dep ffmpeg: {
   git: "https://github.com/jonasmyoha/raeVideo.git"
   subdir: "packages/ffmpeg"
-  version: "0.13.1"
-  hash: "git-tree:5c1ea04d20c241acd8254697a0ce21209786853c"
+  version: "0.14.0"
+  hash: "git-tree:cc27430ac013f3602a5b677d71dcbfe70914f4c7"
 }
 ```
 

@@ -1,0 +1,252 @@
+# Every codec through whatever decodes it here (docs/design.md §1, §10): the
+# platform's decoder first, then packages/ffmpeg. The output is the same on each
+# platform: on a Mac H.264, HEVC and ProRes are VideoToolbox's, on Windows all
+# of them are FFmpeg's, H.264 and HEVC on the graphics card when it takes them.
+#
+# 1. Each file's frames in order, and after seeks, show their own counters (the
+#    16 cells at 3/4 of the height) at their own times: a decoder that holds
+#    frames back (B-frames, frame threads) must still give frame n for n.
+# 2. The same with FFmpeg kept off the graphics card, and the two give the same
+#    bytes where the card was used (H.264 and HEVC decoding is exact).
+# 3. A decoder taken off the card in the middle of a file goes on with the right
+#    frames on the CPU.
+# 4. 4:2:2 HEVC, which the card's decoder is not offered for, comes from the CPU
+#    without an error (checked on Windows: elsewhere it is the platform's file).
+# 5. A 10-bit file at its own depth keeps its 1,024 or 877 codes, and at 8 bits
+#    has at most 256.
+#
+# RAE_CODECS_VERBOSE=1 also says which files were decoded on the graphics card.
+open Sys
+open ffmpeg/Ffmpeg
+open video/FrameStream
+open video/VideoBackends
+open video/VideoDecoder
+
+func readCounter(frame: view VideoFrame) ret Int {
+  let luma: List(UInt8) = frame.copyPlane()
+  let row: Int = frame.height * 3 / 4 + frame.height / 16
+  var value: Int = 0
+  loop var bit: Int = 0, bit < 16, ++bit {
+    let x: Int = bit * frame.width / 16 + frame.width / 32
+    value = value * 2
+    if (luma.copyAtDefault(index: row * frame.width + x) as Int) > 128 {
+      value = value + 1
+    }
+  }
+  ret value
+}
+
+func equalBytes(first: view List(UInt8), second: view List(UInt8)) ret Bool {
+  if first.length() is not second.length() {
+    ret false
+  }
+  loop var i: Int = 0, i < first.length(), ++i {
+    if first.copyAtDefault(index: i) is not second.copyAtDefault(index: i) {
+      ret false
+    }
+  }
+  ret true
+}
+
+func sameBytes(first: view VideoFrame, second: view VideoFrame) ret Bool {
+  # the card gives two planes, the CPU three: luma is compared as it is, chroma
+  # sample by sample
+  if not equalBytes(first: first.copyPlane(), second: second.copyPlane()) {
+    ret false
+  }
+  if first.layout is not FrameLayout.nv12 or second.layout is not FrameLayout.planar420 {
+    ret first.layout is second.layout
+  }
+  let pairs: List(UInt8) = first.copyPlane(plane: 1)
+  let blue: List(UInt8) = second.copyPlane(plane: 1)
+  let red: List(UInt8) = second.copyPlane(plane: 2)
+  loop var i: Int = 0, i < blue.length(), ++i {
+    if pairs.copyAtDefault(index: 2 * i) is not blue.copyAtDefault(index: i) or pairs.copyAtDefault(
+      index: 2 * i + 1
+    ) is not red.copyAtDefault(index: i) {
+      ret false
+    }
+  }
+  ret true
+}
+
+func decodeTable(graphicsCard: view Bool) ret List(VideoBackendChoice) {
+  var table: List(VideoBackendChoice) = defaultVideoBackends()
+  let unusedAdded: Bool = addFfmpegBackend(table: table, graphicsCard: graphicsCard)
+  ret table
+}
+
+func framesInOrder(stream: mod FrameStream, frameDuration: view Int) ret Bool {
+  loop var i: Int = 0, i < stream.frameCount(), ++i {
+    var frame: VideoFrame = stream.takeFrame(frameIndex: i)
+    let counter: Int = readCounter(frame: frame)
+    let time: Int = frame.presentationTime.value
+    let given: Bool = frame.handle is not 0
+    releaseFrame(frame: frame)
+    if not given or counter is not i or time is not i * frameDuration {
+      log("  frame {i}: given {given}, counter {counter}, time {time} {stream.decoder.error}")
+      ret false
+    }
+  }
+  ret true
+}
+
+func seeksShow(stream: mod FrameStream) ret Bool {
+  let count: Int = stream.frameCount()
+  let targets: List(Int) = List(Int) {
+    count / 2
+    3
+    count - 1
+    count / 3
+    count / 3 + 1
+    count / 3 + 2
+    0
+    count - 2
+  }
+  loop let target: Int in targets {
+    var frame: VideoFrame = stream.takeFrame(frameIndex: target)
+    let counter: Int = readCounter(frame: frame)
+    let given: Bool = frame.handle is not 0
+    releaseFrame(frame: frame)
+    if not given or counter is not target {
+      log("  a seek to {target}: given {given}, counter {counter} {stream.decoder.error}")
+      ret false
+    }
+  }
+  ret true
+}
+
+func checkFile(name: view String, frameDuration: view Int) ret Bool {
+  let path: String = "tests/media/{name}"
+  var stream: FrameStream = openFrameStream(path: path, table: decodeTable(graphicsCard: true))
+  var plain: FrameStream = openFrameStream(path: path, table: decodeTable(graphicsCard: false))
+  if stream.error.length() > 0 or plain.error.length() > 0 {
+    log("{name}: {stream.error} {plain.error}")
+    ret false
+  }
+  let ordered: Bool = stream.framesInOrder(frameDuration: frameDuration) and plain.framesInOrder(
+    frameDuration: frameDuration
+  )
+  let card: Bool = stream.decoder.isOnGraphicsCard()
+  let offCard: Bool = not plain.decoder.isOnGraphicsCard()
+  if getEnv(name: "RAE_CODECS_VERBOSE") is "1" {
+    log("  {name}: on the graphics card {card}")
+  }
+  let sought: Bool = stream.seeksShow() and plain.seeksShow()
+  # every fifth frame of both, compared
+  var same: Bool = true
+  if card {
+    loop var i: Int = 0, i < stream.frameCount() and same, i += 5 {
+      var first: VideoFrame = stream.takeFrame(frameIndex: i)
+      var second: VideoFrame = plain.takeFrame(frameIndex: i)
+      same = sameBytes(first: first, second: second)
+      releaseFrame(frame: first)
+      releaseFrame(frame: second)
+    }
+  }
+  # off the card in the middle: from the next keyframe asked for, on the CPU
+  var left: Bool = true
+  if card {
+    var before: VideoFrame = stream.takeFrame(frameIndex: 4)
+    releaseFrame(frame: before)
+    left = stream.decoder.leaveGraphicsCard() and not stream.decoder.isOnGraphicsCard()
+    stream.startAt(keyframe: 0)
+    left = left and stream.framesInOrder(frameDuration: frameDuration)
+  }
+  log(
+    "{name}: {stream.frameCount()} frames in order {ordered}, seeks {sought}, the card and the CPU agree {same and offCard}, going on without the card {left}"
+  )
+  stream.close()
+  plain.close()
+  ret ordered and sought and same and offCard and left
+}
+
+# 4:2:2 HEVC (tools/makeHevc422.c), the graphics card allowed: right frames, not
+# from the card. Only Windows decodes HEVC through FFmpeg.
+func checkFallback() ret Bool {
+  var ok: Bool = true
+  when Target.os is Os.windows {
+    var stream: FrameStream = openFrameStream(
+      path: "tests/media/counterHevc422.mp4"
+      table: decodeTable(graphicsCard: true)
+    )
+    ok = stream.framesInOrder(frameDuration: 1001) and stream.seeksShow()
+    if stream.decoder.isOnGraphicsCard() or stream.decoder.error.length() > 0 {
+      log("  on the card {stream.decoder.isOnGraphicsCard()}, error {stream.decoder.error}")
+      ok = false
+    }
+    stream.close()
+  }
+  log("4:2:2 HEVC falls back to the CPU (Windows only): {ok}")
+  ret ok
+}
+
+# The distinct luma codes along the 10-bit ramp of frame 0
+func rampCodes(path: view String, depth: view FrameDepth, graphicsCard: view Bool) ret Int {
+  var stream: FrameStream = openFrameStream(
+    path: path
+    table: decodeTable(graphicsCard: graphicsCard)
+    depth: depth
+  )
+  var frame: VideoFrame = stream.takeFrame(frameIndex: 0)
+  var codes: Int = 0
+  if frame.handle is not 0 and frame.layout is not FrameLayout.unsupported {
+    let luma: List(UInt8) = frame.copyPlane()
+    let row: Int = frame.height * 5 / 8
+    var last: Int = -1
+    loop var i: Int = 0, i < 1024, ++i {
+      let index: Int = row * frame.width + 128 + i
+      var code: Int = luma.copyAtDefault(index: index) as Int
+      if frame.bitDepth > 8 {
+        code = ((luma.copyAtDefault(index: index * 2) as Int) + (luma.copyAtDefault(
+          index: index * 2 + 1
+        ) as Int) * 256) shr (16 - frame.bitDepth)
+      }
+      if code is not last {
+        codes = codes + 1
+      }
+      last = code
+    }
+  } else {
+    log("  {path}: no frame {stream.error} {stream.decoder.error}")
+  }
+  releaseFrame(frame: frame)
+  stream.close()
+  ret codes
+}
+
+func checkRamp(name: view String, least: view Int) ret Bool {
+  let path: String = "tests/media/{name}"
+  let deep: Int = rampCodes(path: path, depth: FrameDepth.source, graphicsCard: true)
+  let deepPlain: Int = rampCodes(path: path, depth: FrameDepth.source, graphicsCard: false)
+  let eight: Int = rampCodes(path: path, depth: FrameDepth.eightBit, graphicsCard: true)
+  let eightPlain: Int = rampCodes(path: path, depth: FrameDepth.eightBit, graphicsCard: false)
+  let ok: Bool = deep > least and deepPlain > least and eight > 200 and eight <= 256 and eightPlain > 200 and eightPlain <= 256
+  log("{name}: more than {least} luma codes at its depth and at most 256 at 8 bits: {ok}")
+  if not ok {
+    log("  codes: {deep} and {deepPlain} at its depth, {eight} and {eightPlain} at 8 bits")
+  }
+  ret ok
+}
+
+func main() ret Int {
+  if not ffmpegAvailable() {
+    log("FAIL: FFmpeg did not load: {ffmpegProblem()}")
+    ret 1
+  }
+  var ok: Bool = true
+  ok = checkFile(name: "counter709.mp4", frameDuration: 1001) and ok
+  ok = checkFile(name: "counter601full.mp4", frameDuration: 24) and ok
+  ok = checkFile(name: "counterHevc.mp4", frameDuration: 1001) and ok
+  ok = checkFile(name: "counterProres.mov", frameDuration: 100) and ok
+  ok = checkFile(name: "counterDnxhr.mov", frameDuration: 1001) and ok
+  ok = checkFallback() and ok
+  ok = checkRamp(name: "ramp10Hevc.mp4", least: 950) and ok
+  ok = checkRamp(name: "ramp10Prores.mov", least: 800) and ok
+  if not ok {
+    log("FAIL")
+    ret 1
+  }
+  log("done")
+  ret 0
+}

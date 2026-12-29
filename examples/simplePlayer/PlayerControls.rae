@@ -23,6 +23,7 @@ open app3d/UiShell
 open audio/Audio
 open ecs/ComponentTable
 open ecs/Entity
+open ffmpeg/Ffmpeg
 open gpu/GpuIds
 open gpu/GpuLifetime
 open gpu/GpuResources
@@ -67,6 +68,16 @@ type PlayerApp {
   frameHeight: Int
 }
 
+# What decodes the files: the platform's decoder first, then FFmpeg (DNxHR, VP9;
+# on Windows everything, docs/design.md §1)
+func playerBackends() ret List(VideoBackendChoice) {
+  var table: List(VideoBackendChoice) = defaultVideoBackends()
+  if not addFfmpegBackend(table: table) {
+    log("[simplePlayer] FFmpeg did not load: {ffmpegProblem()}")
+  }
+  ret table
+}
+
 func createPlayerApp(path: view String, player: own VideoPlayer) ret PlayerApp {
   ret PlayerApp {
     player: own player
@@ -103,7 +114,7 @@ func pollOpenedFile(app: mod PlayerApp, audio: mod AudioEngine) ret Bool {
   }
   app.choosing = false
   app.player.close(audio: audio)
-  app.player = openVideoPlayer(path: picked, table: defaultVideoBackends())
+  app.player = openVideoPlayer(path: picked, table: playerBackends())
   app.path = copy picked
   app.dragging = false
   app.workTimes.clear()

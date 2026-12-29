@@ -38,7 +38,6 @@ open ui/Scene
 open ui/SceneFile
 open ui/SceneLoader
 open ui/UiSystems
-open video/VideoBackends
 open video/VideoPlayer
 open PlayerControls
 open PlayerTest
@@ -162,7 +161,7 @@ func main() ret Int {
   var audio: AudioEngine = audioStart(settings: settings)
   var app: PlayerApp = createPlayerApp(
     path: path
-    player: openVideoPlayer(path: path, table: defaultVideoBackends())
+    player: openVideoPlayer(path: path, table: playerBackends())
   )
   if app.player.error.length() > 0 {
     log("[simplePlayer] {path}: {app.player.error}")

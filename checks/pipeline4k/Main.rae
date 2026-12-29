@@ -26,6 +26,7 @@
 #   ./rae run checks/pipeline4k/Main.rae -- build/media/counter4k.mp4 /tmp/sites.txt
 open Atomic
 open audio/Audio
+open ffmpeg/Ffmpeg
 open gpu/DeviceFeatures
 open gpu/GpuIds
 open gpu/GpuLifetime
@@ -79,6 +80,17 @@ func countSummary(counts: view List(Int)) ret String {
   ret "mean {total / max(a: 1, b: counts.length())}, most {most}, {total} in {counts.length()} refreshes"
 }
 
+# The platform's decoder, and FFmpeg after it (on Windows it decodes everything).
+# RAE_CHECK_CPU=1 keeps FFmpeg off the graphics card.
+func checkBackends() ret List(VideoBackendChoice) {
+  var table: List(VideoBackendChoice) = defaultVideoBackends()
+  let unusedAdded: Bool = addFfmpegBackend(
+    table: table
+    graphicsCard: getEnv(name: "RAE_CHECK_CPU") is not "1"
+  )
+  ret table
+}
+
 func main() ret Int {
   var path: String = "build/media/counter4k60.mp4"
   # a second argument: write where the playing part's allocations come from
@@ -104,9 +116,9 @@ func main() ret Int {
   var issuer: IdIssuer = IdIssuer.create()
   if var resources: GpuResources = GpuResources.create(issuer: issuer, capacity: 1024) {
     var audio: AudioEngine = audioStartOffline(sampleRate: 48000, blockFrames: 256)
-    var player: VideoPlayer = openVideoPlayer(path: path, table: defaultVideoBackends())
+    var player: VideoPlayer = openVideoPlayer(path: path, table: checkBackends())
     var pipeline: FramePipeline = createFramePipeline(budgetBytes: budgetBytes)
-    let source: Int = pipeline.addSource(path: path, table: defaultVideoBackends())
+    let source: Int = pipeline.addSource(path: path, table: checkBackends())
     if player.error.length() > 0 or source is 0 {
       log(
         "{path}: {player.error} {pipeline.sourceError(sourceNumber: source)} (make it with: sh tests/media/make.sh 4k)"

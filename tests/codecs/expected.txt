@@ -1,0 +1,9 @@
+counter709.mp4: 90 frames in order true, seeks true, the card and the CPU agree true, going on without the card true
+counter601full.mp4: 20 frames in order true, seeks true, the card and the CPU agree true, going on without the card true
+counterHevc.mp4: 48 frames in order true, seeks true, the card and the CPU agree true, going on without the card true
+counterProres.mov: 30 frames in order true, seeks true, the card and the CPU agree true, going on without the card true
+counterDnxhr.mov: 30 frames in order true, seeks true, the card and the CPU agree true, going on without the card true
+4:2:2 HEVC falls back to the CPU (Windows only): true
+ramp10Hevc.mp4: more than 950 luma codes at its depth and at most 256 at 8 bits: true
+ramp10Prores.mov: more than 800 luma codes at its depth and at most 256 at 8 bits: true
+done

@@ -2,21 +2,24 @@
 # the 4K files, `sh tests/media/make.sh 4k`, and real time), a measurement to
 # run by hand and write down in docs/measurements.md.
 #
-#   ./rae run checks/copyPath4k/Main.rae
+#   ./rae run checks/copyPath4k/Main.rae                  # the Mac's two files
+#   ./rae run checks/copyPath4k/Main.rae -- one.mp4 ...   # these files
 #
 # 1. Each frame of build/media/counter4k.mp4 (H.264) and counter4kHevc.mp4
 #    (HEVC), 3840x2160 at 29.97 fps, 300 frames: the time to decode it
-#    (VideoToolbox), to upload its planes (the queue's copy from the locked
-#    frame) and to convert it (the compute pass, waited for). Mean, 95th
-#    percentile and largest, in ms.
+#    (VideoToolbox; on Windows FFmpeg, with the copy from the graphics card), to
+#    upload its planes (the queue's copy from the locked frame) and to convert it
+#    (the compute pass, waited for). Mean, 95th percentile and largest, in ms.
 # 2. The same files played by video/VideoPlayer against the real clock: the
 #    audio engine is offline but rendered to keep up with the wall clock, the
 #    display refreshes at 60 Hz, and each new frame is uploaded and converted
 #    at once. The work per refresh, the refreshes whose work took longer than
 #    the refresh (16.7 ms), and the frames the player had to skip.
 import Math
+open Sys
 open Time
 open audio/Audio
+open ffmpeg/Ffmpeg
 open gpu/GpuIds
 open gpu/GpuResources
 open media/MediaTime
@@ -57,8 +60,19 @@ func summary(times: view List(Int)) ret String {
   ret "mean {mean} ms, p95 {p95} ms, largest {largest} ms"
 }
 
+# The platform's decoder, and FFmpeg after it (on Windows it decodes everything).
+# RAE_CHECK_CPU=1 keeps FFmpeg off the graphics card.
+func checkBackends() ret List(VideoBackendChoice) {
+  var table: List(VideoBackendChoice) = defaultVideoBackends()
+  let unusedAdded: Bool = addFfmpegBackend(
+    table: table
+    graphicsCard: getEnv(name: "RAE_CHECK_CPU") is not "1"
+  )
+  ret table
+}
+
 func measureFrames(resources: mod GpuResources, path: view String) ret Bool {
-  var stream: FrameStream = openFrameStream(path: path, table: defaultVideoBackends())
+  var stream: FrameStream = openFrameStream(path: path, table: checkBackends())
   if stream.error.length() > 0 {
     log("{path}: {stream.error} (make it with: sh tests/media/make.sh 4k)")
     ret false
@@ -68,13 +82,17 @@ func measureFrames(resources: mod GpuResources, path: view String) ret Bool {
   var convertTimes: List(Int) = {}
   var totalTimes: List(Int) = {}
   let track: Mp4Track = stream.reader.track(trackIndex: stream.trackIndex)
+  # the layout the decoder gives (three planes from FFmpeg on the CPU)
+  var probe: VideoFrame = stream.takeFrame(frameIndex: 0)
+  let layout: FrameLayout = probe.layout
+  releaseFrame(frame: probe)
   if var picture: YuvPicture = createYuvPicture(
     resources: resources
     width: track.width
     height: track.height
-    layout: FrameLayout.nv12
+    layout: layout
   ) {
-    loop var i: Int = 0, i < stream.frameCount(), ++i {
+    loop var i: Int = 1, i < stream.frameCount(), ++i {
       let started: Int = nowNs()
       var frame: VideoFrame = stream.takeFrame(frameIndex: i)
       let decoded: Int = nowNs()
@@ -101,7 +119,9 @@ func measureFrames(resources: mod GpuResources, path: view String) ret Bool {
       releaseFrame(frame: frame)
     }
   }
-  log("{path}: {stream.frameCount()} frames of 3840x2160")
+  log(
+    "{path}: {stream.frameCount()} frames of {track.width}x{track.height}, FFmpeg on the graphics card: {stream.decoder.isOnGraphicsCard()}"
+  )
   log("  decode:  {summary(times: decodeTimes)}")
   log("  upload:  {summary(times: uploadTimes)}")
   log("  convert: {summary(times: convertTimes)}")
@@ -112,7 +132,7 @@ func measureFrames(resources: mod GpuResources, path: view String) ret Bool {
 
 func playInRealTime(resources: mod GpuResources, path: view String) ret Bool {
   var audio: AudioEngine = audioStartOffline(sampleRate: 48000, blockFrames: 256)
-  var player: VideoPlayer = openVideoPlayer(path: path, table: defaultVideoBackends())
+  var player: VideoPlayer = openVideoPlayer(path: path, table: checkBackends())
   if player.error.length() > 0 {
     log("{path}: {player.error}")
     ret false
@@ -120,11 +140,12 @@ func playInRealTime(resources: mod GpuResources, path: view String) ret Bool {
   let track: Mp4Track = player.frames.reader.track(trackIndex: player.frames.trackIndex)
   var workTimes: List(Int) = {}
   var lateRefreshes: Int = 0
+  let first: Bool = player.refresh(audio: audio, hostNs: nowNs())
   if var picture: YuvPicture = createYuvPicture(
     resources: resources
     width: track.width
     height: track.height
-    layout: FrameLayout.nv12
+    layout: player.current.layout
   ) {
     let started: Int = nowNs()
     player.startPlaying(audio: audio, hostNs: started)
@@ -171,7 +192,14 @@ func main() ret Int {
   }
   var issuer: IdIssuer = IdIssuer.create()
   if var resources: GpuResources = GpuResources.create(issuer: issuer, capacity: 64) {
-    let files: List(String) = { "build/media/counter4k.mp4", "build/media/counter4kHevc.mp4" }
+    var files: List(String) = {}
+    loop var i: Int = 0, i < argCount(), ++i {
+      files.add(value: argAt(index: i))
+    }
+    if files.length() is 0 {
+      files.add(value: "build/media/counter4k.mp4")
+      files.add(value: "build/media/counter4kHevc.mp4")
+    }
     loop let path: String in files {
       if not measureFrames(resources: resources, path: path) {
         ret 1

@@ -13,7 +13,8 @@ its license.
   (`--disable-gpl --disable-nonfree`), shared libraries, and only the listed
   decoders, encoders, demuxers and muxers. No GPL or nonfree code is in it.
 - **How it is used:** the program loads libavcodec and libavutil at run time from
-  their own files (dynamic linking): in a macOS app, Contents/Frameworks. You may
+  their own files (dynamic linking): in a macOS app, Contents/Frameworks; on
+  Windows, avcodec-63.dll and avutil-61.dll beside the program. You may
   replace those files with your own build of FFmpeg of the same major versions,
   built from the source above or a modified one, and the program will use it.
   On macOS a signed app may then need signing again, the app and the libraries
@@ -22,6 +23,9 @@ its license.
   unless the app allows that.
 - **Codec patents:** some formats FFmpeg can decode may be covered by patents
   in some countries; FFmpeg's license gives no patent license (docs/design.md
-  §3.1 in raeVideo).
+  §3.1 in raeVideo). The Windows build has FFmpeg's H.264 and HEVC decoders,
+  which are LGPL like the rest but of formats that are patented in many
+  countries: a program shipped with it needs its publisher's own answer to
+  that. The macOS build does not have them (Apple's own decoders are used).
 
 The glue between the program and FFmpeg (raeVideo's packages/ffmpeg) is MIT.

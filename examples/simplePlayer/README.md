@@ -12,7 +12,8 @@ The line at the bottom shows the work per refresh and the frames dropped.
     make run-player                                      # asks for a file
     ./rae run examples/simplePlayer/Main.rae -- clip.mp4   # the same, without make
 
-What it uses: `packages/video`'s `VideoPlayer` (MP4 / MOV, VideoToolbox), with
+What it uses: `packages/video`'s `VideoPlayer` (MP4 / MOV; VideoToolbox on a Mac,
+then `packages/ffmpeg`, which decodes everything on Windows), with
 Rae's audio engine as the clock; Rae's `lib/ui` for the window
 (`assets/Ui.raescene`). The frame is drawn from the player's texture: the
 decoded planes go to the GPU and a compute pass converts them into an RGBA
@@ -70,6 +71,11 @@ The first frame's setup (the 4K textures, the conversion pipeline) takes about
 person. Next steps for smoother playback are the frame pipeline's decode-ahead
 and recording the conversion into the canvas's own frame (docs/design.md §5
 V3), not a zero-copy upload (docs/measurements.md).
+
+On Windows (RTX 3060, 4K at 60 fps, H.264 and 10-bit HEVC on the graphics card,
+files without a sound track): 600 of 600 frames, none dropped, 6 to 7 ms a refresh (docs/measurements.md). Sound in AAC,
+which most MP4 files have, does not play there yet: Rae's audio package has no AAC
+decoder on Windows.
 
 ## Closing
 

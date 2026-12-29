@@ -12,6 +12,9 @@ pack SimplePlayer {
     dep video: {
       path: "../../packages/video"
     }
+    dep ffmpeg: {
+      path: "../../packages/ffmpeg"
+    }
     dep audio: {
       git: "https://github.com/jonasmyoha/rae.git"
       subdir: "packages/audio"

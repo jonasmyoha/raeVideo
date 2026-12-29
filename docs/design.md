@@ -54,7 +54,7 @@ means Rae's.
 - **Windows is FFmpeg only** (decision 2026-12-29): decoding and encoding both go
   through `packages/ffmpeg`, H.264 and HEVC too, with no Media Foundation code of
   our own. H.264 and HEVC are decoded on the graphics card through FFmpeg's
-  d3d11va, with its CPU decoder as the fallback. One path to write and test
+  d3d11va, with its CPU decoder as the fallback (landed: §4). One path to write and test
   instead of two; the patent question of §3.1 is then the program's own on Windows.
 - **FFmpeg, built as LGPL, in its own package (`packages/ffmpeg` here)**, for
   everything the platform cannot do: more containers and codecs on the desktop,
@@ -238,6 +238,29 @@ which `MediaReader` reads back.
 **Then, 2026-12-27: `packages/ffmpeg` 0.12.0** builds FFmpeg 9.1 (its SHA-256 pinned in
 `native/build.sh` and named in `legal/NOTICE.md`), with the same configure line; the glue needed
 no change, and the round trips and the bundle check pass with it.
+
+**Then, 2026-12-29: `packages/ffmpeg` 0.14.0 and `packages/video` 0.20.0, playback on Windows.**
+The package builds FFmpeg there with MSYS2's CLANG64 and nasm, as LGPL `.dll` files, with FFmpeg's
+own H.264 and HEVC decoders added (all video on Windows goes through it, §1), and loads them with
+`LoadLibraryExW`.
+
+- **The graphics card first.** H.264 and HEVC decode through FFmpeg's d3d11va (NVIDIA, AMD, Intel),
+  and each frame is copied to memory (NV12) for the upload path of §7. The copy is asked for right
+  after the decode and read two frames later, so nothing waits for the card
+  ([measurements.md](measurements.md): 3 ms a 4K frame instead of 14). When there is no such card,
+  or it does not take the stream (4:2:2 HEVC on many cards), the first packet goes to FFmpeg's
+  decoder on the CPU's threads instead, and nobody sees an error. If the card fails in the middle
+  of a file, `FrameStream` starts again at the keyframe on the CPU.
+  `VideoDecoder.isOnGraphicsCard()` says which of the two it is, and
+  `addFfmpegBackend(table:, graphicsCard: false)` keeps a program off the card.
+- **Frames held back.** VideoToolbox gives one frame per packet, FFmpeg gives H.264 and HEVC in the
+  order they are shown, some packets late (B-frames, frame threads). So the backend's calls are
+  version 2: each packet carries its sample number and each frame says whose it is; more calls give
+  the frames that are waiting, let out the last ones, and drop them for a seek. The container's
+  times say how many frames may wait, so the decoder never has to guess.
+- **10 bits.** A deeper frame is rounded to 8 bits, or with `FrameDepth.source` given as two planes
+  of 16-bit samples (4:2:0 and 4:2:2), the layouts `LinearPicture` already takes.
+- **What ships.** `BUNDLE` lists the two `.dll` files beside the program and `legal/ffmpeg`.
 
 **Then, 2026-11-15: `packages/ffmpeg` 0.4.0, FFmpeg in a shipped app.** A Rae
 program is a bare executable (Rae makes no `.app` yet), so the package gives

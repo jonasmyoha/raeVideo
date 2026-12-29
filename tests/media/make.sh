@@ -26,6 +26,9 @@
 #                       packages/ffmpeg. Apple has no DNxHR encoder, so the frames
 #                       are made raw here and encoded by an `ffmpeg` command
 #                       (any build: it is a tool run once, not linked)
+#   counterHevc422.mp4  HEVC 4:2:2, 8-bit, 128x64, 10 frames at 29.97 fps, which graphics
+#                       cards mostly refuse: made by tools/makeHevc422.c (any C compiler),
+#                       not here
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 mkdir -p "$root/build/tools"
