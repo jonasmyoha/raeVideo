@@ -48,9 +48,14 @@ means Rae's.
 ## 1. The short answer
 
 - **Decode and encode through the platform first:** VideoToolbox and
-  AVFoundation on Apple, Media Foundation on Windows, `MediaCodec` on Android,
-  VA-API / NVDEC / NVENC on Linux, WebCodecs in the browser. These are the fast
-  (hardware) paths, and they carry the patent licenses for H.264, HEVC and AAC.
+  AVFoundation on Apple, `MediaCodec` on Android, VA-API / NVDEC / NVENC on
+  Linux, WebCodecs in the browser. These are the fast (hardware) paths, and they
+  carry the patent licenses for H.264, HEVC and AAC.
+- **Windows is FFmpeg only** (decision 2026-12-29): decoding and encoding both go
+  through `packages/ffmpeg`, H.264 and HEVC too, with no Media Foundation code of
+  our own. H.264 and HEVC are decoded on the graphics card through FFmpeg's
+  d3d11va, with its CPU decoder as the fallback. One path to write and test
+  instead of two; the patent question of §3.1 is then the program's own on Windows.
 - **FFmpeg, built as LGPL, in its own package (`packages/ffmpeg` here)**, for
   everything the platform cannot do: more containers and codecs on the desktop,
   ProRes and DNxHR on Windows and Linux, software fallback. A program that
@@ -119,8 +124,8 @@ Two things differ from audio:
 
 | codec / format | decode | encode | license of what we use |
 |---|---|---|---|
-| H.264 (AVC) | platform; FFmpeg fallback | platform (VideoToolbox, Media Foundation, MediaCodec, NVENC/VA-API, WebCodecs) | OS; FFmpeg LGPL. **Not x264** (GPL). |
-| HEVC (H.265) | platform; FFmpeg fallback | platform | OS; FFmpeg LGPL. **Not x265** (GPL). Kvazaar (BSD-3) only if a software encoder is needed. |
+| H.264 (AVC) | platform; FFmpeg on Windows and as the fallback | platform (VideoToolbox, MediaCodec, NVENC/VA-API, WebCodecs); on Windows NVENC through FFmpeg | OS; FFmpeg LGPL. **Not x264** (GPL). |
+| HEVC (H.265) | platform; FFmpeg on Windows and as the fallback | platform; on Windows NVENC through FFmpeg | OS; FFmpeg LGPL. **Not x265** (GPL). Kvazaar (BSD-3) only if a software encoder is needed. |
 | AV1 | **dav1d** (BSD-2, C + assembly, the fastest); platform where hardware has it | **SVT-AV1** (BSD-3-Clause-Clear + AOM patent license) or **rav1e** (BSD-2, Rust with a C API) | permissive |
 | VP8 / VP9 | **libvpx** (BSD-3); platform | libvpx | permissive |
 | ProRes | Apple: VideoToolbox; elsewhere FFmpeg (`prores`) | Apple: VideoToolbox; elsewhere FFmpeg (`prores_ks`) | OS; LGPL |
@@ -310,8 +315,8 @@ Mirrors the audio layers. A program uses the top two.
                         composite, scopes, output transform       lib/webgpu)
   V3  Frame pipeline    decode-ahead, frame cache, GPU upload    (Rae, worker threads)
   V2  Media API         demux, decode, encode, mux, one Rae API  (Rae + backends)
-  V1  Backends          VideoToolbox/AVFoundation · Media Foundation ·
-                        MediaCodec · VA-API/NVDEC/NVENC · WebCodecs ·
+  V1  Backends          VideoToolbox/AVFoundation · MediaCodec ·
+                        VA-API/NVDEC/NVENC · WebCodecs ·
                         dav1d · libvpx · SVT-AV1 · OpenEXR · [ffmpeg package]
 ```
 
@@ -384,7 +389,7 @@ each frame has its own timestamp.
 
 Export runs the same graph with no device and no display: for each output frame
 time, render the image graph, read back or hand the texture to the encoder (a
-GPU texture goes straight to VideoToolbox / Media Foundation / NVENC where the
+GPU texture goes straight to VideoToolbox / NVENC where the
 platform allows it); the audio engine renders offline in the same loop by sample
 time; the muxer interleaves both. Export is deterministic, which is also how it
 is tested (§10).
@@ -630,7 +635,7 @@ Depends on the audio steps for its clock (audio 1/6 to 4/6).
    where the timeline is, in `mediaeditor`.
 5. **The FFmpeg package** (`packages/ffmpeg`, `ffmpeg/v0.1.0`, **landed
    2026-11-14**, §4), dav1d, libvpx, the WebM reader.
-6. **Other platforms.** Windows (Media Foundation, NVENC), Linux (VA-API, the
+6. **Other platforms.** Windows (the FFmpeg package), Linux (VA-API, the
    FFmpeg package), Android (`MediaCodec`), the web (WebCodecs,
    `importExternalTexture`).
 7. **Pro.** HDR output, the zero-copy paths, the Resolve match by measurement,
@@ -648,6 +653,8 @@ Depends on the audio steps for its clock (audio 1/6 to 4/6).
   where there is no VideoToolbox); FFmpeg's software H.264 / HEVC decoders are
   not built at all, so their patents stay out (§3.1). A program that needs
   them would get a second, opt-in build of the package.
+  **Changed 2026-12-29:** on Windows the package does build them, as it does all
+  video there (section 1).
 - **V2 — where video and the permissive libraries live.** Decided 2026-11-11
   as `packages/video` in the Rae repository, like `packages/audio`
   (`audio-design.md` §13 D6). **Changed 2026-11-14:** Rae takes only
