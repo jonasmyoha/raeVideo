@@ -1,0 +1,111 @@
+# 4K frames at their depth, measured (docs/design.md §5 V3): for each file given, its first 60
+# frames decoded in order on this thread (as a pipeline worker does) and each put in a frame
+# cache (video/FrameCache storeFrame: the planes copied to the GPU, the main thread's part); the
+# time a frame of each, and the bytes. Not a test: it needs the 4K files (the editor's
+# checks/videoBudget/make.sh), a measurement to run by hand.
+#
+#   ./rae run checks/depth4k/Main.rae -- <file> [<file>...]
+open gpu/GpuIds
+open gpu/GpuLifetime
+open gpu/GpuResources
+open Sys
+open Time
+open video/FrameCache
+open video/FrameStream
+open video/VideoBackends
+open video/VideoDecoder
+open webgpu/Context
+
+func milliseconds(nanoseconds: view Int) ret Float {
+  ret (nanoseconds as Float) / 1000000.0
+}
+
+func median(times: view List(Int)) ret Int {
+  var sorted: List(Int) = List.create(Int, cap: times.length())
+  loop let time: Int in times {
+    var at: Int = sorted.length()
+    loop at > 0 and sorted.copyAtDefault(index: at - 1) > time {
+      at = at - 1
+    }
+    sorted.insert(index: at, value: time)
+  }
+  ret sorted.copyAtDefault(index: sorted.length() / 2)
+}
+
+func measure(
+  resources: mod GpuResources
+  path: view String
+  depth: view FrameDepth
+  name: view String
+) {
+  var stream: FrameStream = openFrameStream(path: path, table: defaultVideoBackends(), depth: depth)
+  if stream.error.length() > 0 {
+    log("{path}: {stream.error}")
+    ret
+  }
+  var cache: FrameCache = createFrameCache(budgetBytes: 2048 * 1024 * 1024)
+  var decodes: List(Int) = {}
+  var uploads: List(Int) = {}
+  var bitDepth: Int = 0
+  var bytes: Int = 0
+  loop var i: Int = 0, i < 60, ++i {
+    let started: Int = nowNs()
+    var frame: VideoFrame = stream.takeFrame(frameIndex: i)
+    let decoded: Int = nowNs()
+    bitDepth = frame.bitDepth
+    let stored: Bool = cache.storeFrame(
+      resources: resources
+      sourceNumber: 1
+      frameIndex: i
+      frame: frame
+      pinnedSource: 0
+      pinnedFrame: -1
+    )
+    let uploaded: Int = nowNs()
+    if stored {
+      decodes.add(value: decoded - started)
+      uploads.add(value: uploaded - decoded)
+    }
+    releaseFrame(frame: frame)
+  }
+  if cache.frames.length() > 0 {
+    bytes = cache.bytes / cache.frames.length()
+  }
+  log(
+    "{name} {path}: {bitDepth}-bit frames, {bytes / 1048576} MB each in the cache; decode median {milliseconds(
+      nanoseconds: median(times: decodes)
+    )} ms, upload (storeFrame) median {milliseconds(nanoseconds: median(times: uploads))} ms ({uploads.length()} stored)"
+  )
+  releaseFrameCache(this: cache, resources: resources)
+  stream.close()
+}
+
+func main() ret Int {
+  var ready: Int = 0
+  unsafe {
+    ready = webgpuBootstrap()
+  }
+  if ready is not 1 {
+    log("no GPU")
+    ret 1
+  }
+  var issuer: IdIssuer = IdIssuer.create()
+  if var resources: GpuResources = GpuResources.create(issuer: issuer, capacity: 4096) {
+    loop var i: Int = 0, i < argCount(), ++i {
+      measure(
+        resources: resources
+        path: argAt(index: i)
+        depth: FrameDepth.source
+        name: "at its depth"
+      )
+      measure(
+        resources: resources
+        path: argAt(index: i)
+        depth: FrameDepth.eightBit
+        name: "at 8 bits"
+      )
+    }
+    ret 0
+  }
+  ret 1
+}
