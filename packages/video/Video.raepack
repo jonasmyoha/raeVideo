@@ -2,7 +2,7 @@ pack Video {
   format: "raepack"
   version: 1
   meta: {
-    version: "0.19.2"
+    version: "0.20.0"
   }
   rae: {
     version: "0.4.341"

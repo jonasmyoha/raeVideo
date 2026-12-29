@@ -7,11 +7,14 @@
 #     if frame.handle is not 0 { ... frame.copyPlane() ...; releaseFrame(frame: frame) }
 #     decoder.close()
 #
-# Frames come out in decode order, one per packet (both backends decode each
-# packet synchronously, without reordering or holding frames back);
-# video/FrameStream puts them in the order they are shown. A frame is 8-bit
-# Y'CbCr: VideoToolbox gives NV12 (Y, then Cb and Cr interleaved at half width
-# and height), a registered backend may give three planes (FrameLayout). It
+# VideoToolbox gives one frame per packet, in decode order. A registered backend
+# may hold frames back and give them later, in the order they are shown: each
+# frame says which sample it is, readyFrame gives the others a packet let go,
+# finishDecoding lets out the last ones and restartDecoding drops them (a seek).
+# video/FrameStream does all that and puts frames in the order they are shown.
+# A frame is 8-bit Y'CbCr: VideoToolbox gives NV12 (Y, then Cb and Cr interleaved
+# at half width and height), a registered backend may give three planes
+# (FrameLayout). It
 # carries the stream's color tags, or the container's where the stream has
 # none. video/YuvPicture turns it into RGB on the GPU. Its holder releases it
 # (releaseFrame).
@@ -101,7 +104,11 @@ type VideoDecoder {
   height: Int
   # the container's color tags, for frames whose stream has none
   tags: ColorTags
-  # "" when a backend opened
+  # what the packets' times count in
+  timebase: Rational
+  # whether the last packet, or the frame asked for after it, failed
+  failed: Bool = false
+  # "" when a backend opened; else why none did, or the last failure
   error: String
 }
 
@@ -203,9 +210,41 @@ func openVideoToolbox(track: view Mp4Track, tags: view ColorTags, output: view I
   }
 }
 
-func openRegistered(track: view Mp4Track, backend: view VideoBackendRef) ret Int {
+# How many frames at most are decoded before one that is shown earlier (0
+# without B-frames), as the container's times say; streams allow 16
+func reorderDepth(track: view Mp4Track) ret Int {
+  var depth: Int = 0
+  if track.compositionOffsets.length() is 0 {
+    ret depth
+  }
+  loop var i: Int = 1, i < track.sampleTimes.length(), ++i {
+    let time: Int = trackPresentationValue(track: track, sampleIndex: i)
+    var earlier: Int = 0
+    loop var j: Int = max(a: 0, b: i - 16), j < i, ++j {
+      if trackPresentationValue(track: track, sampleIndex: j) > time {
+        earlier = earlier + 1
+      }
+    }
+    depth = max(a: depth, b: earlier)
+  }
+  ret depth
+}
+
+func openRegistered(
+  track: view Mp4Track
+  backend: view VideoBackendRef
+  depth: view FrameDepth
+) ret Int {
   let config: List(UInt8) = configBytes(track: track)
   let codecZ: List(UInt8) = textBytesZ(text: backend.codecName)
+  # native/rae_video.h: 1 the source's depth, 2 not on the graphics card
+  var flags: Int = 0
+  if depth is FrameDepth.source {
+    flags = 1
+  }
+  if not backend.graphicsCard {
+    flags = flags + 2
+  }
   unsafe {
     ret rae_video_backend_open(
       backend: backend.number
@@ -214,6 +253,8 @@ func openRegistered(track: view Mp4Track, backend: view VideoBackendRef) ret Int
       height: track.height
       config: config.data
       configSize: track.codecConfig.length()
+      reorder: reorderDepth(track: track)
+      flags: flags
     )
   }
 }
@@ -222,7 +263,7 @@ func openRegistered(track: view Mp4Track, backend: view VideoBackendRef) ret Int
 # opens. `tags` are the container's color tags (MediaReader.colorTagsOfTrack):
 # VideoToolbox is given them, and a frame whose stream has none takes them.
 # `error` says why when none opens. Its frames are at `depth`, 8-bit unless
-# asked (VideoToolbox; a registered backend gives what it gives).
+# asked.
 func openVideoDecoder(
   track: view Mp4Track
   tags: view ColorTags
@@ -237,6 +278,7 @@ func openVideoDecoder(
     width: track.width
     height: track.height
     tags: tags
+    timebase: Rational { numerator: 1, denominator: 1 }
     error: "no backend decodes {track.codec} here"
   }
   loop let backend: VideoBackendRef in backendsFor(table: table, codec: track.codec) {
@@ -249,7 +291,7 @@ func openVideoDecoder(
           output: videoToolboxOutputFor(track: track, depth: depth)
         )
       } else if backend.kind is VideoBackend.registered {
-        handle = openRegistered(track: track, backend: backend)
+        handle = openRegistered(track: track, backend: backend, depth: depth)
       }
       if handle is not 0 {
         decoder.backend = backend.kind
@@ -381,6 +423,9 @@ func layoutOfCode(code: view Int) ret FrameLayout {
   if code is 4 {
     ret FrameLayout.planar444
   }
+  if code is 5 {
+    ret FrameLayout.biplanar422
+  }
   ret FrameLayout.unsupported
 }
 
@@ -419,19 +464,19 @@ func frameOfVideoToolbox(handle: view Int, packet: view MediaPacket) ret VideoFr
 
 # A registered backend's frame: its layout, size and tags read; a tag the
 # stream does not give is the container's
-func frameOfRegistered(
-  this: view VideoDecoder
-  handle: view Int
-  packet: view MediaPacket
-) ret VideoFrame {
+func frameOfRegistered(this: view VideoDecoder, handle: view Int) ret VideoFrame {
   var frame: VideoFrame = noVideoFrame()
   frame.handle = handle
   frame.backend = VideoBackend.registered
   frame.backendNumber = this.backendNumber
-  frame.sampleIndex = packet.sampleIndex
-  frame.presentationTime = packet.presentationTime
   var tags: Int = 0
   unsafe {
+    frame.sampleIndex = rae_video_backend_frame_sample(backend: this.backendNumber, frame: handle)
+    frame.presentationTime = {
+      value: rae_video_backend_frame_time(backend: this.backendNumber, frame: handle)
+      timebase: this.timebase
+    }
+    frame.bitDepth = rae_video_backend_frame_bit_depth(backend: this.backendNumber, frame: handle)
     frame.layout = layoutOfCode(
       code: rae_video_backend_frame_layout(backend: this.backendNumber, frame: handle)
     )
@@ -457,12 +502,14 @@ func frameOfRegistered(
   ret frame
 }
 
-# The frame this packet gave (handle 0 when it gave none, or failed: `error`
-# says so)
+# A frame this packet gave, its own or one held back (handle 0 when it gave
+# none, or failed: `error` says so)
 func decodePacket(this: mod VideoDecoder, packet: view MediaPacket) ret VideoFrame {
   if this.handle is 0 or packet.bytes.length() is 0 {
     ret noVideoFrame()
   }
+  this.timebase = packet.presentationTime.timebase
+  this.failed = false
   var result: Int = 0
   unsafe {
     if this.backend is VideoBackend.videoToolbox {
@@ -481,10 +528,12 @@ func decodePacket(this: mod VideoDecoder, packet: view MediaPacket) ret VideoFra
         size: packet.bytes.length()
         time: packet.presentationTime.value
         timescale: packet.presentationTime.timebase.denominator
+        sample: packet.sampleIndex
       )
     }
   }
   if result < 0 {
+    this.failed = true
     this.error = "decoding sample {packet.sampleIndex} failed ({result})"
     ret noVideoFrame()
   }
@@ -494,7 +543,75 @@ func decodePacket(this: mod VideoDecoder, packet: view MediaPacket) ret VideoFra
   if this.backend is VideoBackend.videoToolbox {
     ret frameOfVideoToolbox(handle: result, packet: packet)
   }
-  ret this.frameOfRegistered(handle: result, packet: packet)
+  ret this.frameOfRegistered(handle: result)
+}
+
+# Whether this decoder may give a packet's frame after a later packet
+func holdsFrames(this: view VideoDecoder) ret Bool {
+  ret this.backend is VideoBackend.registered
+}
+
+# Another frame that is ready without a packet (handle 0 when there is none)
+func readyFrame(this: mod VideoDecoder) ret VideoFrame {
+  if this.handle is 0 or not this.holdsFrames() {
+    ret noVideoFrame()
+  }
+  var result: Int = 0
+  unsafe {
+    result = rae_video_backend_next_frame(backend: this.backendNumber, decoder: this.handle)
+  }
+  if result < 0 {
+    this.failed = true
+    this.error = "decoding failed ({result})"
+  }
+  if result <= 0 {
+    ret noVideoFrame()
+  }
+  ret this.frameOfRegistered(handle: result)
+}
+
+# After the last packet: readyFrame then gives the frames still held back, and
+# the next packet comes after restartDecoding
+func finishDecoding(this: mod VideoDecoder) {
+  if this.handle is not 0 and this.holdsFrames() {
+    unsafe {
+      let unusedStatus: Int = rae_video_backend_finish(
+        backend: this.backendNumber
+        decoder: this.handle
+      )
+    }
+  }
+}
+
+# Before a packet that does not follow the last one (a keyframe): drops the
+# frames held back
+func restartDecoding(this: mod VideoDecoder) {
+  if this.handle is not 0 and this.holdsFrames() {
+    unsafe {
+      rae_video_backend_restart(backend: this.backendNumber, decoder: this.handle)
+    }
+  }
+}
+
+# Whether a registered backend decodes on the graphics card, once a frame has
+# come (VideoToolbox decides for itself and is not asked)
+func isOnGraphicsCard(this: view VideoDecoder) ret Bool {
+  if this.handle is 0 or not this.holdsFrames() {
+    ret false
+  }
+  unsafe {
+    ret rae_video_backend_on_graphics_card(backend: this.backendNumber, decoder: this.handle) is 1
+  }
+}
+
+# Goes on on the CPU, from a keyframe; false when it cannot
+func leaveGraphicsCard(this: mod VideoDecoder) ret Bool {
+  if not this.isOnGraphicsCard() {
+    ret false
+  }
+  unsafe {
+    ret rae_video_backend_leave_graphics_card(backend: this.backendNumber, decoder: this.handle) is 1
+  }
 }
 
 func close(this: mod VideoDecoder) {

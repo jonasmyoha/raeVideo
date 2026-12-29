@@ -170,25 +170,48 @@ int64_t rae_video_file_write_at(int64_t file, uint8_t* bytes, int64_t count, int
  * A package with its own decoder (packages/ffmpeg) hands its calls over as a
  * pointer to this struct, from Rae (video/VideoBackends.registerBackend), so
  * neither package's C names the other's symbols. `version` must be
- * RAE_VIDEO_BACKEND_CALLS_VERSION. A frame of such a backend is 8-bit
- * Y'CbCr in the layout `frame_layout` says:
+ * RAE_VIDEO_BACKEND_CALLS_VERSION. A frame of such a backend is Y'CbCr in the
+ * layout `frame_layout` says:
  *   1 two planes, CbCr interleaved, 4:2:0 (NV12)
  *   2 three planes, 4:2:0     3 three planes, 4:2:2     4 three planes, 4:4:4
- *   0 a layout the video package cannot show yet (10-bit, RGB, ...)
+ *   5 two planes, CbCr interleaved, 4:2:2
+ *   0 a layout the video package cannot show yet (RGB, ...)
+ * 8-bit, or with RAE_VIDEO_DECODE_SOURCE_DEPTH layouts 1 and 5 may have
+ * `frame_bit_depth` bits, in 16-bit samples with the code in the top bits;
  * and `frame_tags` gives its color tags as ITU-T H.273 code points: matrix in
  * bits 0-7, primaries 8-15, transfer 16-23, and bit 24 for full range
  * (2, unspecified, when the stream does not say). */
-#define RAE_VIDEO_BACKEND_CALLS_VERSION 1
+#define RAE_VIDEO_BACKEND_CALLS_VERSION 2
+/* open's flags: frames at the source's depth, not 8 bits; and never on the
+ * graphics card */
+#define RAE_VIDEO_DECODE_SOURCE_DEPTH 1
+#define RAE_VIDEO_DECODE_NO_GRAPHICS_CARD 2
 typedef struct RaeVideoBackendCalls {
   int64_t version;
-  /* a decoder for the codec the backend knows as `codec_z` ("dnxhd", "vp9") */
+  /* a decoder for the codec the backend knows as `codec_z` ("dnxhd", "vp9");
+   * `reorder`: how many frames at most are decoded before one shown earlier */
   int64_t (*open)(uint8_t* codec_z, int64_t width, int64_t height, uint8_t* config,
-                  int64_t config_size);
-  /* like rae_video_vt_decode: a frame, 0 for none yet, or a negative error */
+                  int64_t config_size, int64_t reorder, int64_t flags);
+  /* takes the packet of sample number `sample`: a frame, 0 for none yet, or a
+   * negative error. The frame may be an earlier packet's (frame_sample). */
   int64_t (*decode)(int64_t decoder, uint8_t* packet, int64_t size, int64_t time,
-                    int64_t timescale);
+                    int64_t timescale, int64_t sample);
+  /* another frame that is ready, 0 for none, or a negative error */
+  int64_t (*next_frame)(int64_t decoder);
+  /* no packet follows: next_frame gives the frames held back */
+  int64_t (*finish)(int64_t decoder);
+  /* drops the frames held back: the next packet is a keyframe elsewhere */
+  void (*restart)(int64_t decoder);
+  /* 1 when it decodes on the graphics card (known after the first packet) */
+  int64_t (*on_graphics_card)(int64_t decoder);
+  /* decodes on the CPU from the next packet, a keyframe: 1, or 0 */
+  int64_t (*leave_graphics_card)(int64_t decoder);
   void (*close)(int64_t decoder);
   int64_t (*frame_layout)(int64_t frame);
+  int64_t (*frame_bit_depth)(int64_t frame);
+  /* the packet's sample number and time */
+  int64_t (*frame_sample)(int64_t frame);
+  int64_t (*frame_time)(int64_t frame);
   int64_t (*frame_width)(int64_t frame);
   int64_t (*frame_height)(int64_t frame);
   int64_t (*frame_plane_bytes_per_row)(int64_t frame, int64_t plane);
@@ -201,11 +224,20 @@ typedef struct RaeVideoBackendCalls {
  * of another version or the table is full */
 int64_t rae_video_backend_register(void* calls);
 int64_t rae_video_backend_open(int64_t backend, uint8_t* codec_z, int64_t width, int64_t height,
-                               uint8_t* config, int64_t config_size);
+                               uint8_t* config, int64_t config_size, int64_t reorder,
+                               int64_t flags);
 int64_t rae_video_backend_decode(int64_t backend, int64_t decoder, uint8_t* packet, int64_t size,
-                                 int64_t time, int64_t timescale);
+                                 int64_t time, int64_t timescale, int64_t sample);
+int64_t rae_video_backend_next_frame(int64_t backend, int64_t decoder);
+int64_t rae_video_backend_finish(int64_t backend, int64_t decoder);
+void rae_video_backend_restart(int64_t backend, int64_t decoder);
+int64_t rae_video_backend_on_graphics_card(int64_t backend, int64_t decoder);
+int64_t rae_video_backend_leave_graphics_card(int64_t backend, int64_t decoder);
 void rae_video_backend_close(int64_t backend, int64_t decoder);
 int64_t rae_video_backend_frame_layout(int64_t backend, int64_t frame);
+int64_t rae_video_backend_frame_bit_depth(int64_t backend, int64_t frame);
+int64_t rae_video_backend_frame_sample(int64_t backend, int64_t frame);
+int64_t rae_video_backend_frame_time(int64_t backend, int64_t frame);
 int64_t rae_video_backend_frame_width(int64_t backend, int64_t frame);
 int64_t rae_video_backend_frame_height(int64_t backend, int64_t frame);
 int64_t rae_video_backend_frame_plane_bytes_per_row(int64_t backend, int64_t frame,

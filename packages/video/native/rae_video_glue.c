@@ -69,15 +69,41 @@ static const RaeVideoBackendCalls* rae_video_backend(int64_t backend) {
 }
 
 int64_t rae_video_backend_open(int64_t backend, uint8_t* codec_z, int64_t width, int64_t height,
-                               uint8_t* config, int64_t config_size) {
+                               uint8_t* config, int64_t config_size, int64_t reorder,
+                               int64_t flags) {
   const RaeVideoBackendCalls* calls = rae_video_backend(backend);
-  return calls ? calls->open(codec_z, width, height, config, config_size) : 0;
+  return calls ? calls->open(codec_z, width, height, config, config_size, reorder, flags) : 0;
 }
 
 int64_t rae_video_backend_decode(int64_t backend, int64_t decoder, uint8_t* packet, int64_t size,
-                                 int64_t time, int64_t timescale) {
+                                 int64_t time, int64_t timescale, int64_t sample) {
   const RaeVideoBackendCalls* calls = rae_video_backend(backend);
-  return calls ? calls->decode(decoder, packet, size, time, timescale) : -1;
+  return calls ? calls->decode(decoder, packet, size, time, timescale, sample) : -1;
+}
+
+int64_t rae_video_backend_next_frame(int64_t backend, int64_t decoder) {
+  const RaeVideoBackendCalls* calls = rae_video_backend(backend);
+  return calls ? calls->next_frame(decoder) : 0;
+}
+
+int64_t rae_video_backend_finish(int64_t backend, int64_t decoder) {
+  const RaeVideoBackendCalls* calls = rae_video_backend(backend);
+  return calls ? calls->finish(decoder) : 0;
+}
+
+void rae_video_backend_restart(int64_t backend, int64_t decoder) {
+  const RaeVideoBackendCalls* calls = rae_video_backend(backend);
+  if (calls) calls->restart(decoder);
+}
+
+int64_t rae_video_backend_on_graphics_card(int64_t backend, int64_t decoder) {
+  const RaeVideoBackendCalls* calls = rae_video_backend(backend);
+  return calls ? calls->on_graphics_card(decoder) : 0;
+}
+
+int64_t rae_video_backend_leave_graphics_card(int64_t backend, int64_t decoder) {
+  const RaeVideoBackendCalls* calls = rae_video_backend(backend);
+  return calls ? calls->leave_graphics_card(decoder) : 0;
 }
 
 void rae_video_backend_close(int64_t backend, int64_t decoder) {
@@ -88,6 +114,21 @@ void rae_video_backend_close(int64_t backend, int64_t decoder) {
 int64_t rae_video_backend_frame_layout(int64_t backend, int64_t frame) {
   const RaeVideoBackendCalls* calls = rae_video_backend(backend);
   return calls && frame ? calls->frame_layout(frame) : 0;
+}
+
+int64_t rae_video_backend_frame_bit_depth(int64_t backend, int64_t frame) {
+  const RaeVideoBackendCalls* calls = rae_video_backend(backend);
+  return calls && frame ? calls->frame_bit_depth(frame) : 8;
+}
+
+int64_t rae_video_backend_frame_sample(int64_t backend, int64_t frame) {
+  const RaeVideoBackendCalls* calls = rae_video_backend(backend);
+  return calls && frame ? calls->frame_sample(frame) : -1;
+}
+
+int64_t rae_video_backend_frame_time(int64_t backend, int64_t frame) {
+  const RaeVideoBackendCalls* calls = rae_video_backend(backend);
+  return calls && frame ? calls->frame_time(frame) : 0;
 }
 
 int64_t rae_video_backend_frame_width(int64_t backend, int64_t frame) {

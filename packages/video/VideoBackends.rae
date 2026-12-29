@@ -3,8 +3,9 @@
 # lists its backends in the order they are tried; a program may reorder the
 # table or add to it.
 #
-# Apple: VideoToolbox for H.264, HEVC and ProRes. Other platforms have no
-# backend of their own yet (docs/design.md §11 step 6).
+# Apple: VideoToolbox for H.264, HEVC and ProRes. Windows: everything through
+# packages/ffmpeg (docs/design.md §1), which the program adds. Other platforms
+# have no backend of their own yet (docs/design.md §11 step 6).
 #
 # Another package adds a decoder of its own (packages/ffmpeg, docs/design.md
 # §4) in two steps: registerBackend hands its C calls to this package's C and
@@ -23,6 +24,8 @@ type VideoBackendRef {
   # what the backend calls the codec ("" for VideoToolbox, which takes the
   # four characters)
   codecName: String
+  # whether a registered backend may decode on the graphics card
+  graphicsCard: Bool = true
 }
 
 type VideoBackendChoice {
@@ -36,9 +39,19 @@ func videoToolboxRef() ret VideoBackendRef {
 }
 
 # A registered backend, `number` from registerBackend, for a codec it calls
-# `codecName`
-func registeredRef(number: view Int, codecName: view String) ret VideoBackendRef {
-  ret VideoBackendRef { kind: VideoBackend.registered, number: number, codecName: copy codecName }
+# `codecName`; with `graphicsCard` false it decodes on the CPU even where it
+# could use the graphics card
+func registeredRef(
+  number: view Int
+  codecName: view String
+  graphicsCard: view Bool = true
+) ret VideoBackendRef {
+  ret VideoBackendRef {
+    kind: VideoBackend.registered
+    number: number
+    codecName: copy codecName
+    graphicsCard: graphicsCard
+  }
 }
 
 func backendName(backend: view VideoBackendRef) ret String {

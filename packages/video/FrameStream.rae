@@ -9,8 +9,9 @@
 #
 # Asking for the next frame (n, then n + 1, ...) decodes forward only as far
 # as needed: with B-frames a decoded frame may be shown later, so it waits in
-# `pending`. Asking for a frame behind the decoder, or far ahead of it, starts
-# again at that frame's keyframe. Decoding is on the calling thread, one packet
+# `pending`. A decoder that holds frames back (FFmpeg's) has their samples in
+# `inside` until they come. Asking for a frame behind the decoder, or far ahead
+# of it, starts again at that frame's keyframe. Decoding is on the calling thread, one packet
 # at a time; the decode-ahead on worker threads and the frame cache are the
 # frame pipeline (docs/design.md §5 V3), which comes later.
 import Math
@@ -34,6 +35,10 @@ type FrameStream {
   nextDecode: Int
   # decoded frames not yet taken, any order
   pending: List(VideoFrame)
+  # the samples given to the decoder whose frames have not come out
+  inside: List(Int)
+  # the decoder was told that no packet follows
+  finished: Bool
   # packets decoded so far (each seek and each frame counts)
   decodedPackets: Int
   # "" when the stream can give frames
@@ -85,6 +90,8 @@ func openFrameStream(
     timebase: reader.trackTimebase(trackIndex: trackIndex)
     nextDecode: 0
     pending: {}
+    inside: {}
+    finished: false
     decodedPackets: 0
     error: error
   }
@@ -186,6 +193,76 @@ func dropPending(this: mod FrameStream, frameIndex: view Int, everything: view B
   }
 }
 
+func isInside(this: view FrameStream, sample: view Int) ret Bool {
+  loop let held: Int in this.inside {
+    if held is sample {
+      ret true
+    }
+  }
+  ret false
+}
+
+# Goes to `keyframe`: nothing decoded or half decoded before it is kept
+func startAt(this: mod FrameStream, keyframe: view Int) {
+  this.dropPending(frameIndex: 0, everything: true)
+  this.decoder.restartDecoding()
+  this.inside.clear()
+  this.finished = false
+  this.nextDecode = keyframe
+}
+
+# Takes a frame out of the decoder: into `pending`, or released when it is
+# shown before `frameIndex` (decoded only for the ones after it)
+func keepFrame(this: mod FrameStream, decoded: view VideoFrame, frameIndex: view Int) {
+  var frame: VideoFrame = decoded
+  let shown: Int = this.frameOfSample.copyAtDefault(index: frame.sampleIndex)
+  # frames held back come out in the order they are shown, so the ones before
+  # this one that have not come were lost
+  var i: Int = 0
+  loop i < this.inside.length() {
+    let sample: Int = this.inside.copyAtDefault(index: i)
+    if this.frameOfSample.copyAtDefault(index: sample) <= shown {
+      this.inside.remove(index: i)
+    } else {
+      i = i + 1
+    }
+  }
+  if shown < frameIndex {
+    releaseFrame(frame: frame)
+  } else {
+    this.pending.add(value: frame)
+  }
+}
+
+# Gives the decoder the next packet, or tells it that none follows, and takes
+# every frame it has ready
+func decodeNext(this: mod FrameStream, frameIndex: view Int) {
+  var frame: VideoFrame = noVideoFrame()
+  if this.nextDecode < this.order.length() {
+    let packet: MediaPacket = this.reader.readPacket(
+      trackIndex: this.trackIndex
+      sampleIndex: this.nextDecode
+    )
+    if this.decoder.holdsFrames() {
+      this.inside.add(value: this.nextDecode)
+    }
+    this.nextDecode = this.nextDecode + 1
+    this.decodedPackets = this.decodedPackets + 1
+    frame = this.decoder.decodePacket(packet: packet)
+  } else {
+    this.decoder.finishDecoding()
+    this.finished = true
+    frame = this.decoder.readyFrame()
+  }
+  loop frame.handle is not 0 {
+    this.keepFrame(decoded: frame, frameIndex: frameIndex)
+    frame = this.decoder.readyFrame()
+  }
+  if this.finished {
+    this.inside.clear()
+  }
+}
+
 # Frame `frameIndex` (in presentation order), decoded if it has to be; the
 # caller now holds it and releases it. Handle 0 when it cannot be had.
 func takeFrame(this: mod FrameStream, frameIndex: view Int) ret VideoFrame {
@@ -198,31 +275,20 @@ func takeFrame(this: mod FrameStream, frameIndex: view Int) ret VideoFrame {
   var waiting: Int = this.pendingIndexOf(frameIndex: frameIndex)
   # behind the decoder and no longer waiting, or a keyframe ahead of it is
   # closer: start again there
-  if waiting < 0 and (sample < this.nextDecode or keyframe > this.nextDecode) {
-    this.dropPending(frameIndex: 0, everything: true)
-    this.nextDecode = keyframe
+  let behind: Bool = sample < this.nextDecode and not this.isInside(sample: sample)
+  if waiting < 0 and (behind or keyframe > this.nextDecode) {
+    this.startAt(keyframe: keyframe)
   }
   this.dropPending(frameIndex: frameIndex, everything: false)
-  loop waiting < 0 and this.nextDecode < count {
-    let packet: MediaPacket = this.reader.readPacket(
-      trackIndex: this.trackIndex
-      sampleIndex: this.nextDecode
-    )
-    this.nextDecode = this.nextDecode + 1
-    this.decodedPackets = this.decodedPackets + 1
-    var frame: VideoFrame = this.decoder.decodePacket(packet: packet)
-    if frame.handle is not 0 {
-      let shown: Int = this.frameOfSample.copyAtDefault(index: frame.sampleIndex)
-      if shown < frameIndex {
-        # decoded only to decode the ones after it
-        releaseFrame(frame: frame)
-      } else {
-        this.pending.add(value: frame)
-        if shown is frameIndex {
-          waiting = this.pending.length() - 1
-        }
-      }
+  waiting = this.pendingIndexOf(frameIndex: frameIndex)
+  loop waiting < 0 and (sample >= this.nextDecode or this.isInside(sample: sample)) {
+    this.decodeNext(frameIndex: frameIndex)
+    if this.decoder.failed and this.decoder.leaveGraphicsCard() {
+      # the graphics card failed in the middle of the file (its driver was
+      # restarted, say): the same frames again on the CPU
+      this.startAt(keyframe: keyframe)
     }
+    waiting = this.pendingIndexOf(frameIndex: frameIndex)
   }
   if waiting < 0 {
     ret noVideoFrame()

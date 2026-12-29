@@ -102,6 +102,8 @@ func rae_video_backend_open(
   height: Int
   config: Buffer(UInt8)
   configSize: Int
+  reorder: Int
+  flags: Int
 ) unsafe extern("rae_video_backend_open") ret Int
 
 func rae_video_backend_decode(
@@ -111,7 +113,33 @@ func rae_video_backend_decode(
   size: Int
   time: Int
   timescale: Int
+  sample: Int
 ) unsafe extern("rae_video_backend_decode") ret Int
+
+func rae_video_backend_next_frame(
+  backend: Int
+  decoder: Int
+) unsafe extern("rae_video_backend_next_frame") ret Int
+
+func rae_video_backend_finish(
+  backend: Int
+  decoder: Int
+) unsafe extern("rae_video_backend_finish") ret Int
+
+func rae_video_backend_restart(
+  backend: Int
+  decoder: Int
+) unsafe extern("rae_video_backend_restart")
+
+func rae_video_backend_on_graphics_card(
+  backend: Int
+  decoder: Int
+) unsafe extern("rae_video_backend_on_graphics_card") ret Int
+
+func rae_video_backend_leave_graphics_card(
+  backend: Int
+  decoder: Int
+) unsafe extern("rae_video_backend_leave_graphics_card") ret Int
 
 func rae_video_backend_close(backend: Int, decoder: Int) unsafe extern("rae_video_backend_close")
 
@@ -119,6 +147,21 @@ func rae_video_backend_frame_layout(
   backend: Int
   frame: Int
 ) unsafe extern("rae_video_backend_frame_layout") ret Int
+
+func rae_video_backend_frame_bit_depth(
+  backend: Int
+  frame: Int
+) unsafe extern("rae_video_backend_frame_bit_depth") ret Int
+
+func rae_video_backend_frame_sample(
+  backend: Int
+  frame: Int
+) unsafe extern("rae_video_backend_frame_sample") ret Int
+
+func rae_video_backend_frame_time(
+  backend: Int
+  frame: Int
+) unsafe extern("rae_video_backend_frame_time") ret Int
 
 func rae_video_backend_frame_width(
   backend: Int
