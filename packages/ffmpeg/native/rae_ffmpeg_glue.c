@@ -29,6 +29,7 @@
 #include <libavcodec/avcodec.h>
 #include <libavutil/avutil.h>
 #include <libavutil/buffer.h>
+#include <libavutil/channel_layout.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
@@ -75,6 +76,7 @@ typedef struct {
   X(avutil, av_mallocz)              \
   X(avutil, av_frame_get_buffer)     \
   X(avutil, av_opt_set)              \
+  X(avutil, av_channel_layout_default) \
   X(avutil, av_frame_copy_props)     \
   X(avutil, av_pix_fmt_desc_get)     \
   X(avutil, av_hwdevice_ctx_create)  \
@@ -698,7 +700,7 @@ void* rae_ffmpeg_backend_calls(void) {
  * The encode runs on the caller's thread and FFmpeg's own threads. */
 typedef struct {
   int64_t version;
-  int64_t (*open)(uint8_t*, uint8_t*, int64_t, int64_t, int64_t, int64_t, int64_t);
+  int64_t (*open)(uint8_t*, uint8_t*, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
   int64_t (*input_layout)(int64_t);
   int64_t (*encode)(int64_t, uint8_t*, int64_t);
   int64_t (*finish)(int64_t);
@@ -722,6 +724,7 @@ typedef struct {
   AVCodecContext* context;
   AVPacket* packet;
   int64_t layout;
+  int64_t frame_duration;
   RaeFfmpegPacket* packets;
   int64_t count;
   int64_t capacity;
@@ -737,9 +740,41 @@ static void rae_ffmpeg_encoder_close(int64_t handle) {
   free(encoder);
 }
 
+/* What H.264 and HEVC are opened with: NVIDIA's encoder in its driver
+ * (h264_nvenc, hevc_nvenc) or the one Windows has (h264_mf, hevc_mf). 4:2:0 at
+ * 8 bits, no B-frames (a packet's decode time is its time), a keyframe at
+ * least every 2 seconds, the parameter sets apart from the packets. */
+static void rae_ffmpeg_encoder_set_up_h26x(AVCodecContext* context, const char* name,
+                                           const char* profile, int64_t timescale, int64_t keyframe_interval,
+                                           int64_t frame_duration) {
+  context->max_b_frames = 0;
+  context->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+  if (keyframe_interval <= 0) {
+    int64_t frames = 2 * timescale / (frame_duration > 0 ? frame_duration : timescale / 30 + 1);
+    context->gop_size = frames > 0 ? (int)frames : 1;
+  }
+  if (strstr(name, "_nvenc")) {
+    p_av_opt_set(context->priv_data, "preset", "p5", 0);
+    p_av_opt_set(context->priv_data, "rc", "vbr", 0);
+    p_av_opt_set(context->priv_data, "profile", strncmp(name, "h264", 4) == 0 ? "high" : "main", 0);
+    if (context->bit_rate > 0) {
+      context->rc_max_rate = context->bit_rate * 3 / 2;
+      context->rc_buffer_size = (int)(context->bit_rate < 500000000 ? context->bit_rate * 2 : 1000000000);
+    }
+  } else {
+    /* "card": only an encoder of a graphics card (AMD's, Intel's), not Windows' software */
+    if (strcmp(profile, "card") == 0) {
+      p_av_opt_set(context->priv_data, "hw_encoding", "1", 0);
+      context->pix_fmt = AV_PIX_FMT_NV12;
+    }
+    if (strncmp(name, "h264", 4) == 0) context->profile = AV_PROFILE_H264_HIGH;
+  }
+}
+
 static int64_t rae_ffmpeg_encoder_open(uint8_t* encoder_z, uint8_t* profile_z, int64_t width,
                                        int64_t height, int64_t timescale, int64_t bit_rate,
-                                       int64_t keyframe_interval) {
+                                       int64_t keyframe_interval,
+                                       int64_t frame_duration) {
   if (!rae_ffmpeg_available() || !encoder_z) return 0;
   const AVCodec* codec = p_avcodec_find_encoder_by_name((const char*)encoder_z);
   if (!codec) return 0;
@@ -753,12 +788,15 @@ static int64_t rae_ffmpeg_encoder_open(uint8_t* encoder_z, uint8_t* profile_z, i
   }
   AVCodecContext* context = encoder->context;
   int dnxhd = strcmp((const char*)encoder_z, "dnxhd") == 0;
-  /* DNxHR takes 4:2:2, FFV1 is given 4:2:0 */
+  int ffv1 = strcmp((const char*)encoder_z, "ffv1") == 0;
+  encoder->frame_duration = frame_duration;
+  /* DNxHR takes 4:2:2, the others are given 4:2:0 */
   encoder->layout = dnxhd ? 3 : 2;
   context->pix_fmt = dnxhd ? AV_PIX_FMT_YUV422P : AV_PIX_FMT_YUV420P;
   context->width = (int)width;
   context->height = (int)height;
   context->time_base = (AVRational){1, (int)timescale};
+  if (frame_duration > 0) context->framerate = (AVRational){(int)timescale, (int)frame_duration};
   context->color_primaries = AVCOL_PRI_BT709;
   context->color_trc = AVCOL_TRC_BT709;
   context->colorspace = AVCOL_SPC_BT709;
@@ -766,7 +804,7 @@ static int64_t rae_ffmpeg_encoder_open(uint8_t* encoder_z, uint8_t* profile_z, i
   if (bit_rate > 0) context->bit_rate = bit_rate;
   if (keyframe_interval > 0) context->gop_size = (int)keyframe_interval;
   /* FFV1 keeps its configuration in extradata (MOV's glbl box) when asked to */
-  if (!dnxhd) context->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+  if (ffv1) context->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
   if (profile_z && profile_z[0]) {
     p_av_opt_set(context->priv_data, "profile", (const char*)profile_z, 0);
   }
@@ -776,11 +814,13 @@ static int64_t rae_ffmpeg_encoder_open(uint8_t* encoder_z, uint8_t* profile_z, i
    * frames: drain queues what comes out, and finish flushes the rest. */
   context->thread_count = 0;
   context->thread_type = FF_THREAD_SLICE | FF_THREAD_FRAME;
-  if (!dnxhd) {
+  if (ffv1) {
     /* FFV1 encodes slices in parallel only when the frame has several
      * (version 3, which also checksums each slice by default) */
     p_av_opt_set(context->priv_data, "slices", "24", 0);
     context->level = 3;
+  } else if (!dnxhd) {
+    rae_ffmpeg_encoder_set_up_h26x(context, (const char*)encoder_z, (const char*)profile_z, timescale, keyframe_interval, frame_duration);
   }
   if (p_avcodec_open2(context, codec, NULL) < 0) {
     rae_ffmpeg_encoder_close((int64_t)(intptr_t)encoder);
@@ -830,6 +870,7 @@ static int64_t rae_ffmpeg_encoder_encode(int64_t handle, uint8_t* planes, int64_
   frame->width = context->width;
   frame->height = context->height;
   frame->pts = time;
+  frame->duration = encoder->frame_duration;
   frame->color_primaries = AVCOL_PRI_BT709;
   frame->color_trc = AVCOL_TRC_BT709;
   frame->colorspace = AVCOL_SPC_BT709;
@@ -845,8 +886,15 @@ static int64_t rae_ffmpeg_encoder_encode(int64_t handle, uint8_t* planes, int64_
   int widths[3] = {context->width, chroma_width, chroma_width};
   int heights[3] = {context->height, chroma_height, chroma_height};
   const uint8_t* source = planes;
+  int interleaved = context->pix_fmt == AV_PIX_FMT_NV12; /* one plane of U, V, U, V ... */
   for (int plane = 0; plane < 3; plane++) {
     for (int row = 0; row < heights[plane]; row++) {
+      if (plane > 0 && interleaved) {
+        uint8_t* pairs = frame->data[1] + (size_t)row * (size_t)frame->linesize[1] + (plane - 1);
+        for (int x = 0; x < chroma_width; x++) pairs[x * 2] = source[x];
+        source += chroma_width;
+        continue;
+      }
       memcpy(frame->data[plane] + (size_t)row * (size_t)frame->linesize[plane], source, (size_t)widths[plane]);
       source += widths[plane];
     }
@@ -908,7 +956,7 @@ static int64_t rae_ffmpeg_encoder_copy_config(int64_t handle, uint8_t* into, int
 }
 
 static const RaeFfmpegEncoderCalls g_rae_ffmpeg_encoder_calls = {
-    1,
+    2,
     rae_ffmpeg_encoder_open,
     rae_ffmpeg_encoder_input_layout,
     rae_ffmpeg_encoder_encode,
@@ -924,3 +972,6 @@ static const RaeFfmpegEncoderCalls g_rae_ffmpeg_encoder_calls = {
 void* rae_ffmpeg_encoder_calls(void) {
   return rae_ffmpeg_available() ? (void*)&g_rae_ffmpeg_encoder_calls : NULL;
 }
+
+/* ---- the AAC encoder -------------------------------------------------------- */
+#include "rae_ffmpeg_aac.h"

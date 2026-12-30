@@ -3,7 +3,11 @@
 # VP9, FFV1; ProRes where there is no VideoToolbox), and encode (DNxHR LB and
 # HQ, FFV1). On Windows it decodes H.264 and HEVC too, on the graphics card
 # through D3D11 (NVIDIA, AMD and Intel), and on the CPU what the card does not
-# take: VideoDecoder.isOnGraphicsCard says which.
+# take: VideoDecoder.isOnGraphicsCard says which. There it encodes H.264 and
+# HEVC too, never with software of its own (x264 and x265 are GPL): with
+# NVIDIA's encoder in the graphics card's driver, else with the card's encoder
+# through Windows (AMD, Intel), else, H.264 only, with Windows' own software; and AAC, with
+# FFmpeg's own encoder (addFfmpegAac).
 #
 #     var table: List(VideoBackendChoice) = defaultVideoBackends()
 #     let added: Bool = addFfmpegBackend(table: table)
@@ -11,6 +15,7 @@
 #     var encoders: List(EncoderBackend) = defaultEncoderBackends()
 #     let encoding: Bool = addFfmpegEncoders(table: encoders)
 #     var encoder: VideoEncoder = openVideoEncoder(resources:, settings:, table: encoders)
+#     let sound: Bool = addFfmpegAac()     # then openAacEncoder
 #
 # H.264 and HEVC are patented in many countries and FFmpeg gives no patent
 # license: a program that ships them on Windows answers for that itself
@@ -25,6 +30,7 @@
 # which the glue loads them first), and tools/checkFfmpegInApp.sh checks the app
 # (legal/NOTICE.md). It is never offered on iOS (docs/design.md §4).
 open ffmpeg/FfmpegGlue
+open video/AacEncoder
 open video/VideoBackends
 open video/VideoEncoder
 
@@ -100,7 +106,9 @@ func addFfmpegBackend(
 }
 
 # Adds FFmpeg's encoders to `table`: DNxHR LB and HQ (FFmpeg's dnxhd encoder,
-# 4:2:2) and FFV1 (lossless, given 4:2:0). False when FFmpeg is not available.
+# 4:2:2) and FFV1 (lossless, given 4:2:0); on Windows H.264 and HEVC, NVIDIA's
+# encoder first, then any card's through Windows, then (H.264) Windows' own. False when FFmpeg is
+# not available.
 func addFfmpegEncoders(table: mod List(EncoderBackend)) ret Bool {
   if not ffmpegAvailable() {
     ret false
@@ -130,7 +138,60 @@ func addFfmpegEncoders(table: mod List(EncoderBackend)) ret Bool {
     encoderName: "ffv1"
     profile: ""
   )
+  if Target.os is Os.windows {
+    # the last added is tried first
+    # (Windows' software HEVC encoder refuses every frame, so it is left out)
+    table.addEncoderBackend(
+      codec: VideoCodec.h264
+      number: number
+      encoderName: "h264_mf"
+      profile: ""
+    )
+    addH26x(
+      table: table
+      number: number
+      kind: "mf"
+      profile: "card"
+    )
+    addH26x(
+      table: table
+      number: number
+      kind: "nvenc"
+      profile: ""
+    )
+  }
   ret true
+}
+
+func addH26x(
+  table: mod List(EncoderBackend)
+  number: view Int
+  kind: view String
+  profile: view String
+) {
+  table.addEncoderBackend(
+    codec: VideoCodec.h264
+    number: number
+    encoderName: "h264_{kind}"
+    profile: profile
+  )
+  table.addEncoderBackend(
+    codec: VideoCodec.hevc
+    number: number
+    encoderName: "hevc_{kind}"
+    profile: profile
+  )
+}
+
+# Makes FFmpeg's AAC encoder the one openAacEncoder opens. False when FFmpeg is
+# not available, and where the platform has its own (Apple).
+func addFfmpegAac() ret Bool {
+  if not ffmpegAvailable() {
+    ret false
+  }
+  unsafe {
+    ret registerAacEncoder(calls: rae_ffmpeg_aac_calls())
+  }
 }
 
 func ffmpegText(which: view Int) ret String {

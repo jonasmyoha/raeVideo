@@ -26,7 +26,8 @@
 #      Windows beside the program.
 #
 # macOS first (Linux builds the same way, untested). Windows builds with MSYS2's CLANG64 and
-# its nasm, and has FFmpeg's H.264 and HEVC decoders too, on the graphics card through D3D11
+# its nasm, and has FFmpeg's H.264 and HEVC decoders too, on the graphics card through D3D11,
+# and encodes them with NVIDIA's encoder (its MIT headers pinned below) or Windows' own, and AAC
 # (docs/design.md §1: Windows is FFmpeg only). Never iOS: an LGPL library inside an App Store
 # app is not what this package offers (docs/design.md §4).
 set -euo pipefail
@@ -42,6 +43,10 @@ fi
 VERSION="9.1"
 SHA256="1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433"
 URL="https://ffmpeg.org/releases/ffmpeg-$VERSION.tar.xz"
+# Windows only: NVIDIA's headers for the encoder in its driver, as FFmpeg packs them (MIT)
+NVIDIA_VERSION="12.1.14.0"
+NVIDIA_SHA256="62b30ab37e4e9be0d0c5b37b8fee4b094e38e570984d56e1135a6b6c2c164c9f"
+NVIDIA_URL="https://github.com/FFmpeg/nv-codec-headers/releases/download/n$NVIDIA_VERSION/nv-codec-headers-$NVIDIA_VERSION.tar.gz"
 # What it can decode, encode, read and write; nothing else is built
 COMPONENTS=(
   --enable-decoder=dnxhd,prores,vp8,vp9,ffv1
@@ -67,22 +72,27 @@ case "$(uname -s)" in
 esac
 start=$(date +%s)
 mkdir -p "$CACHE"
+# Fetches $1 into $2 unless it is there, and refuses it unless its SHA-256 is $3
+fetch() {
+  local got
+  if [ ! -f "$2" ]; then
+    echo "ffmpeg: fetching $1"
+    curl -fL --retry 3 --max-time 600 -o "$2.part" "$1"
+    mv "$2.part" "$2"
+  fi
+  if command -v shasum > /dev/null; then
+    got="$(shasum -a 256 "$2" | cut -d' ' -f1)"
+  else
+    got="$(sha256sum "$2" | cut -d' ' -f1)"
+  fi
+  if [ "$got" != "$3" ]; then
+    rm -f "$2"
+    echo "ffmpeg: $1 has SHA-256 $got, not the pinned $3; refused" >&2
+    exit 1
+  fi
+}
 tarball="$CACHE/ffmpeg-$VERSION.tar.xz"
-if [ ! -f "$tarball" ]; then
-  echo "ffmpeg: fetching $URL"
-  curl -fL --retry 3 --max-time 600 -o "$tarball.part" "$URL"
-  mv "$tarball.part" "$tarball"
-fi
-if command -v shasum > /dev/null; then
-  got="$(shasum -a 256 "$tarball" | cut -d' ' -f1)"
-else
-  got="$(sha256sum "$tarball" | cut -d' ' -f1)"
-fi
-if [ "$got" != "$SHA256" ]; then
-  rm -f "$tarball"
-  echo "ffmpeg: $URL has SHA-256 $got, not the pinned $SHA256; refused" >&2
-  exit 1
-fi
+fetch "$URL" "$tarball" "$SHA256"
 
 source="$CACHE/source"
 rm -rf "$source"
@@ -104,10 +114,29 @@ CONFIGURE=(
 if [ "$libraryEnding" = dylib ]; then
   CONFIGURE+=(--install-name-dir=@loader_path)
 elif [ "$libraryEnding" = dll ]; then
+  nvidiaTarball="$CACHE/nv-codec-headers-$NVIDIA_VERSION.tar.gz"
+  fetch "$NVIDIA_URL" "$nvidiaTarball" "$NVIDIA_SHA256"
+  tar -xf "$nvidiaTarball" -C "$source"
+  nvidia="$source/nv-codec-headers-$NVIDIA_VERSION"
+  # the notice its license asks for, from the header itself
+  sed -n '1,/\*\//p' "$nvidia/include/ffnvcodec/nvEncodeAPI.h" > "$INSTALL/legal/NVIDIA-HEADERS"
+  # FFmpeg's configure asks pkg-config for these headers, and for nothing else here: this
+  # answers it, on a machine with or without a pkg-config
+  cat > "$source/pkg-config" << ANSWER
+#!/bin/sh
+case "\$*" in
+  --version) echo 1.0 ;;
+  *ffnvcodec*) case "\$*" in *--cflags*) echo "-I../nv-codec-headers-$NVIDIA_VERSION/include" ;; esac ;;
+  *) exit 1 ;;
+esac
+ANSWER
+  chmod +x "$source/pkg-config"
   CONFIGURE+=(
     --target-os=mingw64 --arch=x86_64 --cc=clang --ar=llvm-ar --nm=llvm-nm --ranlib=llvm-ranlib
     --enable-w32threads --enable-d3d11va
     --enable-decoder=h264,hevc
+    --pkg-config=../pkg-config --enable-ffnvcodec --enable-nvenc --enable-mediafoundation
+    --enable-encoder=h264_nvenc,hevc_nvenc,h264_mf,hevc_mf,aac
     # FFmpeg compiles the d3d11va2 code only when d3d11va is asked for too
     --enable-hwaccel=h264_d3d11va,hevc_d3d11va,h264_d3d11va2,hevc_d3d11va2
   )
@@ -166,8 +195,10 @@ fi
 {
   echo "$fromFolder/$avutilFile $toFolder$avutilFile"
   echo "$fromFolder/$avcodecFile $toFolder$avcodecFile"
-  for file in NOTICE.md COPYING.LGPLv2.1 CONFIGURE SOURCE; do
-    echo "legal/$file $toLegal/$file"
+  for file in NOTICE.md COPYING.LGPLv2.1 CONFIGURE SOURCE NVIDIA-HEADERS; do
+    if [ -f "$INSTALL/legal/$file" ]; then
+      echo "legal/$file $toLegal/$file"
+    fi
   done
 } > "$INSTALL/BUNDLE"
 end=$(date +%s)

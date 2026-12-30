@@ -12,6 +12,8 @@ its license.
 - **How it was built:** the configure line is in CONFIGURE: LGPL only
   (`--disable-gpl --disable-nonfree`), shared libraries, and only the listed
   decoders, encoders, demuxers and muxers. No GPL or nonfree code is in it.
+  The Windows build uses NVIDIA's headers for the encoder in its graphics driver, which are
+  under the MIT license (their notice is in NVIDIA-HEADERS).
 - **How it is used:** the program loads libavcodec and libavutil at run time from
   their own files (dynamic linking): in a macOS app, Contents/Frameworks; on
   Windows, avcodec-63.dll and avutil-61.dll beside the program. You may
@@ -21,7 +23,7 @@ its license.
   with one identity of your own (`codesign --force --deep --sign <identity>
   <the app>`), because macOS refuses a library signed by someone else in it
   unless the app allows that.
-- **Codec patents:** some formats FFmpeg can decode may be covered by patents
+- **Codec patents:** some formats FFmpeg can decode or encode may be covered by patents
   in some countries; FFmpeg's license gives no patent license (docs/design.md
   §3.1 in raeVideo). The Windows build has FFmpeg's H.264 and HEVC decoders,
   which are LGPL like the rest but of formats that are patented in many

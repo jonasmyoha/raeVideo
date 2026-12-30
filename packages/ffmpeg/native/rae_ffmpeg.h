@@ -17,9 +17,13 @@ int64_t rae_ffmpeg_available(void);
  * is not available */
 void* rae_ffmpeg_backend_calls(void);
 /* The encoder calls to give to video's rae_video_encoder_register (a
- * RaeVideoEncoderCalls: "dnxhd" with a DNxHR profile, "ffv1"), or NULL when
+ * RaeVideoEncoderCalls: "dnxhd" with a DNxHR profile, "ffv1", and on Windows
+ * "h264_nvenc", "hevc_nvenc", "h264_mf", "hevc_mf"), or NULL when
  * FFmpeg is not available */
 void* rae_ffmpeg_encoder_calls(void);
+/* The AAC encoder's calls to give to video's rae_video_aac_register (a
+ * RaeVideoAacCalls), or NULL when FFmpeg is not available */
+void* rae_ffmpeg_aac_calls(void);
 /* A text about the loaded FFmpeg into `into` (at most `capacity` bytes, no
  * zero added): 1 its configure line, 2 its license, 3 its version, 4 why it
  * did not load, 5 the folder its libraries were loaded from. Its length. */
