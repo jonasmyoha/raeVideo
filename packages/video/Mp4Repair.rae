@@ -1,0 +1,883 @@
+# video/Mp4Repair — a playable copy of an MP4 or MOV whose index is lost (docs/design.md §5.1).
+#
+#     var repair: Mp4Repair = startMp4Repair(source: "clips/stopped.mp4", target: "")
+#     loop repair.phase is RepairPhase.scanning or repair.phase is RepairPhase.writing {
+#       stepMp4Repair(repair: repair, budget: 1024 * 1024)
+#       ... mp4RepairProgress(repair: repair) ...
+#     }
+#     if repair.phase is RepairPhase.finished { ... repair.target, mp4RepairSummary(repair: repair)
+#     }
+#
+# When a writer stops before the end, the file has its media data but no moov, the index that says
+# where each frame is. The H.264 in it is kept as MP4 keeps it: each NAL unit after its length in 4
+# bytes, the frames in decode order, chunks of sound (and other tracks) between them. The repair:
+#
+# 1. scans the data from the first sequence set: unit after unit by their lengths, each header
+#    checked (video/H264Syntax); where what follows cannot be a unit, it is other data (a chunk of
+#    sound), and the scan looks for the next place where three units follow one another. Units are
+#    put together into frames (a slice that starts at macroblock 0 starts one, with the parameter
+#    sets and SEI before it);
+# 2. puts each run of frames from one IDR to the next in the order they are shown, by their
+#    picture order counts: a count that skips (a frame lost) leaves a gap in the time, so every
+#    frame after it stays at its time, and the frame before it is held; a frame number that skips
+#    is a reference frame lost;
+# 3. copies the frames, unchanged, into a new MP4 through video/MediaWriter, timed at the stream's
+#    frame rate (its VUI's; else the caller's, else 25 fps, said so), IDR frames as sync samples.
+#
+# Nothing is written to the source, which is only opened to read. The copy is written to
+# "<target>.partial", a name made only when free (Files' createNew), and renamed to the target only
+# when it is finished and its index reads back, without replacing a file of that name
+# (renameToFree);
+# a failed or canceled repair removes its partial file. The work is done in steps (`budget` bytes
+# each) so a program's frames go on while it runs. Sound is not recovered (its packets' sizes are
+# not known without the index): the summary says so.
+import Math
+import Sys
+open Files
+open media/Mp4
+open media/Mp4Writer
+open video/VideoGlue
+open video/MediaReader
+open video/MediaWriter
+open video/NalUnits
+open video/H264Syntax
+open video/MediaCheck
+
+enum RepairPhase {
+  scanning
+  writing
+  finished
+  failed
+  canceled
+}
+
+# A unit at a place in the file as the scan sees it
+type RepairUnit {
+  ok: Bool = false
+  # the header looks right but the unit goes on past the file's end
+  pastEnd: Bool = false
+  length: Int = 0
+  kind: Int = 0
+  reference: Int = 0
+  slice: H264SliceStart = {}
+}
+
+type Mp4Repair {
+  source: String
+  target: String
+  partial: String
+  phase: RepairPhase = RepairPhase.scanning
+  # why it failed, for a person
+  error: String = ""
+  file: Int = -1
+  fileSize: Int = 0
+  position: Int = 0
+  # the frame rate the copy is timed at; whether the stream gave it
+  rateNumerator: Int = 0
+  rateDenominator: Int = 1
+  rateFromStream: Bool = false
+  # the stream does not say it, and the caller gave it
+  rateFromCaller: Bool = false
+  # the bytes most recently read, for looking through other data
+  window: List(UInt8) = {}
+  windowStart: Int = 0
+  hasSequence: Bool = false
+  sequence: opt H264Sequence = none
+  sequenceUnit: List(UInt8) = {}
+  pictureSetUnit: List(UInt8) = {}
+  # sequence sets that differ from the first
+  sequenceChanges: Int = 0
+  # the frames: where each is, its size, whether it is an IDR, its picture order count, and (once
+  # its run is put in order) the slot it is shown in, the slot it is decoded in and its length in
+  # slots (a slot is one frame's time)
+  frameStarts: List(Int) = {}
+  frameSizes: List(Int) = {}
+  frameKeys: List(Bool) = {}
+  frameOrders: List(Int) = {}
+  frameShown: List(Int) = {}
+  frameDecoded: List(Int) = {}
+  frameDurations: List(Int) = {}
+  # the frame being read (-1 none), and units before its first slice
+  pendingStart: Int = -1
+  currentStart: Int = -1
+  currentEnd: Int = 0
+  currentKey: Bool = false
+  currentOrder: Int = 0
+  sawKey: Bool = false
+  orderHigh: Int = 0
+  orderLow: Int = 0
+  referenceFrameNumber: Int = -1
+  # the run of frames since the last IDR, and the slots before it
+  periodStart: Int = 0
+  periodBase: Int = 0
+  # looking for the next unit after other data: from where, and where that data began (-1 not)
+  searchFrom: Int = -1
+  regionStart: Int = 0
+  # what was found
+  otherSizes: List(Int) = {}
+  otherBytes: Int = 0
+  referencesMissing: Int = 0
+  framesMissing: Int = 0
+  missingSlots: List(Int) = {}
+  missingCounts: List(Int) = {}
+  brokenSlices: Int = 0
+  droppedBeforeKey: Int = 0
+  lastFrameCut: Bool = false
+  # writing
+  writer: MediaWriter
+  trackIndex: Int = 0
+  written: Int = 0
+  shift: Int = 0
+  slotDuration: Int = 1
+  timescale: Int = 1
+  totalSlots: Int = 0
+  bytesToWrite: Int = 0
+  bytesWritten: Int = 0
+}
+
+func closedWriter() ret MediaWriter {
+  ret MediaWriter {
+    container: ContainerKind.mp4
+    file: -1
+    offset: 0
+    mdatStart: 0
+    tracks: {}
+    error: ""
+  }
+}
+
+func greatestDivisor(a: view Int, b: view Int) ret Int {
+  var x: Int = abs(value: a)
+  var y: Int = abs(value: b)
+  loop y is not 0 {
+    let rest: Int = x % y
+    x = y
+    y = rest
+  }
+  ret x
+}
+
+func lastSlash(path: view String) ret Int {
+  if let slash: Int = path.lastIndexOf(sub: "/") {
+    ret slash
+  }
+  ret -1
+}
+
+func folderOf(path: view String) ret String {
+  let slash: Int = lastSlash(path: path)
+  if slash < 0 {
+    ret ""
+  }
+  ret path.sub(start: 0, len: slash + 1)
+}
+
+func nameOf(path: view String) ret String {
+  let slash: Int = lastSlash(path: path)
+  ret path.sub(start: slash + 1, len: path.length() - slash - 1)
+}
+
+func sameBytes(a: view List(UInt8), b: view List(UInt8)) ret Bool {
+  if a.length() is not b.length() {
+    ret false
+  }
+  loop var i: Int = 0, i < a.length(), ++i {
+    if a.copyAtDefault(index: i) is not b.copyAtDefault(index: i) {
+      ret false
+    }
+  }
+  ret true
+}
+
+func addBytes(bytes: mod List(UInt8), more: view List(UInt8)) {
+  loop let byte: UInt8 in more {
+    bytes.add(value: byte)
+  }
+}
+
+# "<folder>/<name>_repaired.mp4", or "... _repaired 2.mp4" and on, the first whose name and partial
+# name are both free
+func repairedPathFor(source: view String) ret String {
+  let folder: String = folderOf(path: source)
+  var stem: String = nameOf(path: source)
+  if let dot: Int = stem.lastIndexOf(sub: ".") {
+    if dot > 0 {
+      stem = stem.sub(start: 0, len: dot)
+    }
+  }
+  loop var number: Int = 1, number < 1000, ++number {
+    var candidate: String = "{folder}{stem}_repaired.mp4"
+    if number > 1 {
+      candidate = "{folder}{stem}_repaired {number}.mp4"
+    }
+    if not Sys.exists(path: candidate) and not Sys.exists(path: "{candidate}.partial") {
+      ret candidate
+    }
+  }
+  ret "{folder}{stem}_repaired.mp4"
+}
+
+func failRepair(repair: mod Mp4Repair, reason: view String) {
+  if repair.writer.file >= 0 {
+    unsafe {
+      rae_video_file_close(file: repair.writer.file)
+    }
+    repair.writer.file = -1
+  }
+  if repair.file >= 0 {
+    unsafe {
+      rae_video_file_close(file: repair.file)
+    }
+    repair.file = -1
+  }
+  if repair.partial.length() > 0 and Sys.exists(path: repair.partial) {
+    unsafe {
+      let unusedRemoved: Int = nativeRemoveFile(path: repair.partial)
+    }
+  }
+  repair.phase = RepairPhase.failed
+  repair.error = copy reason
+}
+
+# A repair of `source` into `target` ("" for repairedPathFor's name), timed at `rateNumerator` /
+# `rateDenominator` frames a second when the stream does not say (0: 25 fps)
+func startMp4Repair(
+  source: view String
+  target: view String
+  rateNumerator: view Int = 0
+  rateDenominator: view Int = 1
+) ret Mp4Repair {
+  var repair: Mp4Repair = {
+    source: copy source
+    target: copy target
+    partial: ""
+    writer: closedWriter()
+    rateNumerator: rateNumerator
+    rateDenominator: max(a: 1, b: rateDenominator)
+  }
+  let check: MediaFileCheck = checkMediaFile(path: source)
+  if not check.repairable {
+    var reason: String = "This file cannot be repaired here."
+    if check.state is MediaFileState.readable {
+      reason = "This file has its index: it needs no repair."
+    } else if let problem: String = check.problems.copyAt(index: check.problems.length() - 1) {
+      reason = problem
+    }
+    failRepair(repair: repair, reason: reason)
+    ret repair
+  }
+  if repair.target.length() is 0 {
+    repair.target = repairedPathFor(source: source)
+  }
+  if repair.target is source {
+    failRepair(repair: repair, reason: "The repaired copy cannot have the original's name.")
+    ret repair
+  }
+  if Sys.exists(path: repair.target) {
+    failRepair(
+      repair: repair
+      reason: "A file named {nameOf(path: repair.target)} is already there."
+    )
+    ret repair
+  }
+  let free: Int = Sys.freeSpace(path: folderOf(path: repair.target))
+  # some disks say 0 here (macOS's space free for important use, on an external exFAT disk): not
+  # known then; a disk that is full fails the writing, which removes the partial file
+  if free > 0 and free < check.size {
+    failRepair(
+      repair: repair
+      reason: "There is not enough space for the copy: it needs about {byteCountText(
+        bytes: check.size
+      )}, and {byteCountText(bytes: free)} are free."
+    )
+    ret repair
+  }
+  # the partial file's name is taken now, and only if it is free
+  let partial: String = "{repair.target}.partial"
+  var made: Int = -1
+  unsafe {
+    made = nativeCreateNew(path: partial)
+    if made >= 0 {
+      let unusedClosed: Int = nativeCloseFile(fd: made)
+    }
+  }
+  if made < 0 {
+    failRepair(
+      repair: repair
+      reason: "The copy cannot be made beside the original ({nameOf(path: partial)}: error {-made})."
+    )
+    ret repair
+  }
+  repair.partial = partial
+  let pathZ: List(UInt8) = textBytesZ(text: source)
+  unsafe {
+    repair.file = rae_video_file_open(pathZ: pathZ.data)
+    if repair.file >= 0 {
+      repair.fileSize = rae_video_file_size(file: repair.file)
+    }
+  }
+  if repair.file < 0 {
+    failRepair(repair: repair, reason: "The file cannot be opened to read.")
+    ret repair
+  }
+  repair.position = check.sequenceAt
+  if check.dataStart >= 0 and check.sequenceAt > check.dataStart {
+    repair.otherSizes.add(value: check.sequenceAt - check.dataStart)
+    repair.otherBytes = check.sequenceAt - check.dataStart
+  }
+  ret repair
+}
+
+# `count` bytes at `at` (fewer at the file's end)
+func bytesAt(repair: view Mp4Repair, at: view Int, count: view Int) ret List(UInt8) {
+  let wanted: Int = min(a: count, b: repair.fileSize - at)
+  if at >= repair.windowStart and at + wanted <= repair.windowStart + repair.window.length() {
+    var bytes: List(UInt8) = List.create(UInt8, cap: max(a: 1, b: wanted))
+    let from: Int = at - repair.windowStart
+    loop var i: Int = 0, i < wanted, ++i {
+      bytes.add(value: repair.window.copyAtDefault(index: from + i))
+    }
+    ret bytes
+  }
+  ret readFileRange(file: repair.file, offset: at, count: wanted)
+}
+
+func isKnownUnitKind(kind: view Int) ret Bool {
+  ret (kind >= 1 and kind <= 12 and kind is not 2 and kind is not 3 and kind is not 4)
+}
+
+func unitAt(repair: view Mp4Repair, at: view Int) ret RepairUnit {
+  var unit: RepairUnit = {}
+  if at + 5 > repair.fileSize {
+    ret unit
+  }
+  let bytes: List(UInt8) = bytesAt(repair: repair, at: at, count: 52)
+  if bytes.length() < 5 {
+    ret unit
+  }
+  unit.length = mp4UInt32(bytes: bytes, at: 0)
+  let header: Int = bytes.copyAtDefault(index: 4) as Int
+  unit.kind = header bitand 31
+  unit.reference = (header shr 5) bitand 3
+  if unit.length < 1 or unit.length > 16 * 1024 * 1024 or header bitand 128 is not 0 {
+    ret unit
+  }
+  if not isKnownUnitKind(kind: unit.kind) {
+    ret unit
+  }
+  let needsReference: Bool = unit.kind is 5 or unit.kind is 7 or unit.kind is 8
+  let neverReference: Bool = unit.kind is 6 or unit.kind >= 9
+  if (needsReference and unit.reference is 0) or (neverReference and unit.reference is not 0) {
+    ret unit
+  }
+  unit.pastEnd = at + 4 + unit.length > repair.fileSize
+  if unit.kind is 1 or unit.kind is 5 {
+    if let sequence: view H264Sequence = repair.sequence {
+      unit.slice = parseH264SliceStart(
+        unit: bytes
+        from: 4
+        count: min(a: unit.length, b: bytes.length() - 4)
+        sequence: sequence
+      )
+      if not unit.slice.valid {
+        ret unit
+      }
+    } else {
+      ret unit
+    }
+  }
+  if unit.kind is 7 {
+    if unit.length > 1024 or unit.pastEnd {
+      ret unit
+    }
+    let whole: List(UInt8) = bytesAt(repair: repair, at: at + 4, count: unit.length)
+    if let unusedSequence: H264Sequence = parseH264Sequence(
+      unit: whole
+      from: 0
+      count: whole.length()
+    ) {
+      unit.ok = true
+    }
+    ret unit
+  }
+  unit.ok = true
+  ret unit
+}
+
+# Three units one after another from `at` (fewer at the file's end): the scan is back in the video
+func unitsFollow(repair: view Mp4Repair, at: view Int) ret Bool {
+  var place: Int = at
+  loop var i: Int = 0, i < 3, ++i {
+    if place >= repair.fileSize {
+      ret i > 0
+    }
+    let unit: RepairUnit = unitAt(repair: repair, at: place)
+    if not unit.ok or unit.pastEnd {
+      ret false
+    }
+    place = place + 4 + unit.length
+  }
+  ret true
+}
+
+func closeFrame(repair: mod Mp4Repair) {
+  if repair.currentStart < 0 {
+    ret
+  }
+  if repair.sawKey {
+    repair.frameStarts.add(value: repair.currentStart)
+    repair.frameSizes.add(value: repair.currentEnd - repair.currentStart)
+    repair.frameKeys.add(value: repair.currentKey)
+    repair.frameOrders.add(value: repair.currentOrder)
+  } else {
+    repair.droppedBeforeKey = repair.droppedBeforeKey + 1
+  }
+  repair.currentStart = -1
+}
+
+# The run of frames from the last IDR put in the order they are shown, in slots from periodBase
+func finishPeriod(repair: mod Mp4Repair) {
+  let end: Int = repair.frameStarts.length()
+  let start: Int = repair.periodStart
+  let count: Int = end - start
+  if count <= 0 {
+    ret
+  }
+  var lowest: Int = repair.frameOrders.copyAtDefault(index: start)
+  var highest: Int = lowest
+  loop var i: Int = start, i < end, ++i {
+    let order: Int = repair.frameOrders.copyAtDefault(index: i)
+    lowest = min(a: lowest, b: order)
+    highest = max(a: highest, b: order)
+  }
+  var step: Int = 0
+  loop var i: Int = start, i < end, ++i {
+    step = greatestDivisor(a: step, b: repair.frameOrders.copyAtDefault(index: i) - lowest)
+  }
+  var slots: Int = count
+  var byCount: Bool = true
+  var pictureOrderType: Int = 0
+  if let sequence: view H264Sequence = repair.sequence {
+    pictureOrderType = sequence.pictureOrderType
+  }
+  if step > 0 and pictureOrderType is 0 {
+    slots = (highest - lowest) / step + 1
+    byCount = slots < count or slots > count * 2
+    # two frames shown at one time: put them in order by count instead
+    var seen: List(Bool) = List.create(Bool, cap: max(a: 1, b: slots))
+    if not byCount {
+      seen.addDefaults(count: slots)
+      loop var i: Int = start, i < end, ++i {
+        let slot: Int = (repair.frameOrders.copyAtDefault(index: i) - lowest) / step
+        if seen.copyAtDefault(index: slot) {
+          byCount = true
+        }
+        seen.set(index: slot, value: true)
+      }
+    }
+  }
+  if byCount {
+    slots = count
+  }
+  # by count: each frame's rank among the run's counts (decode order when equal)
+  loop var i: Int = start, i < end, ++i {
+    let order: Int = repair.frameOrders.copyAtDefault(index: i)
+    var slot: Int = 0
+    if byCount and pictureOrderType is 0 {
+      loop var j: Int = start, j < end, ++j {
+        let other: Int = repair.frameOrders.copyAtDefault(index: j)
+        if other < order or (other is order and j < i) {
+          slot = slot + 1
+        }
+      }
+    } else if byCount {
+      slot = i - start
+    } else {
+      slot = (order - lowest) / step
+    }
+    repair.frameShown.add(value: repair.periodBase + slot)
+    repair.frameDecoded.add(value: repair.periodBase + i - start)
+    repair.frameDurations.add(value: 1)
+  }
+  let missing: Int = slots - count
+  if missing > 0 {
+    repair.framesMissing = repair.framesMissing + missing
+    # each run of slots no frame is shown in: where it starts, how long it is
+    var shown: List(Bool) = List.create(Bool, cap: slots)
+    shown.addDefaults(count: slots)
+    loop var i: Int = start, i < end, ++i {
+      shown.set(index: repair.frameShown.copyAtDefault(index: i) - repair.periodBase, value: true)
+    }
+    var slot: Int = 0
+    loop slot < slots {
+      if shown.copyAtDefault(index: slot) {
+        slot = slot + 1
+      } else {
+        var run: Int = 0
+        loop slot + run < slots and not shown.copyAtDefault(index: slot + run) {
+          run = run + 1
+        }
+        repair.missingSlots.add(value: repair.periodBase + slot)
+        repair.missingCounts.add(value: run)
+        slot = slot + run
+      }
+    }
+    repair.frameDurations.set(index: end - 1, value: 1 + missing)
+  }
+  repair.periodBase = repair.periodBase + slots
+  repair.periodStart = end
+}
+
+func startFrame(repair: mod Mp4Repair, unit: view RepairUnit) {
+  let key: Bool = unit.kind is 5
+  var maxFrameBits: Int = 4
+  var pictureOrderType: Int = 0
+  var pictureOrderBits: Int = 4
+  if let sequence: view H264Sequence = repair.sequence {
+    maxFrameBits = sequence.maxFrameNumberBits
+    pictureOrderType = sequence.pictureOrderType
+    pictureOrderBits = sequence.pictureOrderBits
+  }
+  if key {
+    finishPeriod(repair: repair)
+    repair.sawKey = true
+    repair.orderHigh = 0
+    repair.orderLow = 0
+    repair.referenceFrameNumber = unit.slice.frameNumber
+  } else if repair.referenceFrameNumber >= 0 and repair.sawKey {
+    let most: Int = 1 shl maxFrameBits
+    let number: Int = unit.slice.frameNumber
+    let expected: Int = (repair.referenceFrameNumber + 1) % most
+    if number is not repair.referenceFrameNumber and number is not expected {
+      repair.referencesMissing = repair.referencesMissing + (number - repair.referenceFrameNumber - 1 + most) % most
+    }
+  }
+  var order: Int = repair.frameStarts.length() * 2
+  if pictureOrderType is 0 {
+    let most: Int = 1 shl pictureOrderBits
+    let low: Int = unit.slice.pictureOrderLow
+    var high: Int = repair.orderHigh
+    if low < repair.orderLow and repair.orderLow - low >= most / 2 {
+      high = repair.orderHigh + most
+    } else if low > repair.orderLow and low - repair.orderLow > most / 2 {
+      high = repair.orderHigh - most
+    }
+    order = high + low
+    if unit.reference is not 0 {
+      repair.orderHigh = high
+      repair.orderLow = low
+    }
+  }
+  if unit.reference is not 0 {
+    repair.referenceFrameNumber = unit.slice.frameNumber
+  }
+  repair.currentKey = key
+  repair.currentOrder = order
+}
+
+func handleUnit(repair: mod Mp4Repair, at: view Int, unit: view RepairUnit) {
+  let end: Int = at + 4 + unit.length
+  if unit.kind is 7 {
+    let whole: List(UInt8) = bytesAt(repair: repair, at: at + 4, count: unit.length)
+    if not repair.hasSequence {
+      repair.hasSequence = true
+      repair.sequence = parseH264Sequence(unit: whole, from: 0, count: whole.length())
+      repair.sequenceUnit = whole
+    } else if not sameBytes(a: whole, b: repair.sequenceUnit) {
+      repair.sequenceChanges = repair.sequenceChanges + 1
+    }
+  }
+  if unit.kind is 8 and repair.pictureSetUnit.length() is 0 {
+    repair.pictureSetUnit = bytesAt(repair: repair, at: at + 4, count: min(a: unit.length, b: 4096))
+  }
+  if unit.kind is 1 or unit.kind is 5 {
+    if unit.slice.firstMacroblock is 0 {
+      closeFrame(repair: repair)
+      repair.currentStart = at
+      if repair.pendingStart >= 0 {
+        repair.currentStart = repair.pendingStart
+      }
+      repair.pendingStart = -1
+      startFrame(repair: repair, unit: unit)
+    } else if repair.currentStart < 0 {
+      repair.brokenSlices = repair.brokenSlices + 1
+      ret
+    }
+    repair.currentEnd = end
+    ret
+  }
+  if repair.currentStart >= 0 and unit.kind is 12 {
+    repair.currentEnd = end
+    ret
+  }
+  closeFrame(repair: repair)
+  if repair.pendingStart < 0 {
+    repair.pendingStart = at
+  }
+}
+
+# The file's next `count` bytes from `at` in the window (read when they are not)
+func windowByte(repair: mod Mp4Repair, at: view Int) ret Int {
+  if at < repair.windowStart or at >= repair.windowStart + repair.window.length() {
+    repair.window = readFileRange(
+      file: repair.file
+      offset: at
+      count: min(a: 1024 * 1024, b: repair.fileSize - at)
+    )
+    repair.windowStart = at
+    if repair.window.length() is 0 {
+      ret -1
+    }
+  }
+  ret repair.window.copyAtDefault(index: at - repair.windowStart) as Int
+}
+
+func endRegion(repair: mod Mp4Repair, end: view Int) {
+  let size: Int = end - repair.regionStart
+  if size > 0 {
+    repair.otherSizes.add(value: size)
+    repair.otherBytes = repair.otherBytes + size
+  }
+  repair.searchFrom = -1
+}
+
+# The frames' run ends, the copy is set up
+func finishScan(repair: mod Mp4Repair) {
+  closeFrame(repair: repair)
+  finishPeriod(repair: repair)
+  let count: Int = repair.frameStarts.length()
+  if count is 0 {
+    failRepair(repair: repair, reason: "No complete video frames were found in the file.")
+    ret
+  }
+  var width: Int = 0
+  var height: Int = 0
+  var numerator: Int = 25
+  var denominator: Int = 1
+  if let sequence: view H264Sequence = repair.sequence {
+    width = sequence.width
+    height = sequence.height
+    let rate: List(Int) = h264FrameRate(sequence: sequence)
+    if rate.copyAtDefault(index: 0) > 0 {
+      numerator = rate.copyAtDefault(index: 0)
+      denominator = rate.copyAtDefault(index: 1)
+      repair.rateFromStream = true
+    }
+  }
+  if not repair.rateFromStream and repair.rateNumerator > 0 {
+    numerator = repair.rateNumerator
+    denominator = repair.rateDenominator
+    repair.rateFromCaller = true
+  }
+  let divisor: Int = max(a: 1, b: greatestDivisor(a: numerator, b: denominator))
+  repair.rateNumerator = numerator / divisor
+  repair.rateDenominator = denominator / divisor
+  # a timescale of at least a thousand units a second
+  let scale: Int = max(a: 1, b: (1000 + repair.rateNumerator - 1) / repair.rateNumerator)
+  repair.timescale = repair.rateNumerator * scale
+  repair.slotDuration = repair.rateDenominator * scale
+  repair.shift = 0
+  loop var i: Int = 0, i < count, ++i {
+    let ahead: Int = repair.frameDecoded.copyAtDefault(index: i) - repair.frameShown.copyAtDefault(
+      index: i
+    )
+    repair.shift = max(a: repair.shift, b: ahead)
+  }
+  repair.totalSlots = repair.periodBase
+  repair.bytesToWrite = 0
+  loop let size: Int in repair.frameSizes {
+    repair.bytesToWrite = repair.bytesToWrite + size
+  }
+  repair.writer = openMediaWriter(path: repair.partial, container: ContainerKind.mp4)
+  if repair.writer.error.length() > 0 {
+    failRepair(repair: repair, reason: "The copy cannot be written: {repair.writer.error}.")
+    ret
+  }
+  repair.trackIndex = repair.writer.addVideoTrack(
+    codec: "avc1"
+    width: width
+    height: height
+    timescale: repair.timescale
+  )
+  var parameterSets: List(UInt8) = { 0, 0, 0, 1 }
+  addBytes(bytes: parameterSets, more: repair.sequenceUnit)
+  addBytes(bytes: parameterSets, more: { 0, 0, 0, 1 })
+  addBytes(bytes: parameterSets, more: repair.pictureSetUnit)
+  repair.writer.setTrackConfig(
+    trackIndex: repair.trackIndex
+    config: h264Config(stream: parameterSets)
+  )
+  repair.phase = RepairPhase.writing
+}
+
+func scanStep(repair: mod Mp4Repair, budget: view Int) {
+  var spent: Int = 0
+  loop spent < budget and repair.phase is RepairPhase.scanning {
+    if repair.searchFrom >= 0 {
+      # in other data: the next place three units follow one another
+      var at: Int = repair.searchFrom
+      var found: Bool = false
+      loop spent < budget and at + 5 <= repair.fileSize and not found {
+        let byte: Int = windowByte(repair: repair, at: at)
+        if byte < 0 {
+          break
+        }
+        if byte is 0 and unitsFollow(repair: repair, at: at) {
+          found = true
+        } else {
+          at = at + 1
+          spent = spent + 1
+        }
+      }
+      if found {
+        endRegion(repair: repair, end: at)
+        repair.position = at
+      } else if at + 5 > repair.fileSize {
+        endRegion(repair: repair, end: repair.fileSize)
+        repair.position = repair.fileSize
+      } else {
+        repair.searchFrom = at
+      }
+      continue
+    }
+    if repair.position >= repair.fileSize {
+      finishScan(repair: repair)
+      ret
+    }
+    let unit: RepairUnit = unitAt(repair: repair, at: repair.position)
+    if unit.ok and unit.pastEnd {
+      # the file stops inside this unit: a frame it belongs to is not whole
+      if unit.kind is 1 or unit.kind is 5 {
+        if unit.slice.firstMacroblock is not 0 {
+          repair.currentStart = -1
+        }
+        repair.lastFrameCut = true
+      }
+      repair.position = repair.fileSize
+      continue
+    }
+    if unit.ok and (repair.hasSequence or unit.kind is 7) {
+      handleUnit(repair: repair, at: repair.position, unit: unit)
+      repair.position = repair.position + 4 + unit.length
+      spent = spent + 256
+      continue
+    }
+    closeFrame(repair: repair)
+    repair.pendingStart = -1
+    repair.regionStart = repair.position
+    repair.searchFrom = repair.position + 1
+    spent = spent + 256
+  }
+}
+
+func writeStep(repair: mod Mp4Repair, budget: view Int) {
+  var spent: Int = 0
+  let count: Int = repair.frameStarts.length()
+  loop spent < budget and repair.written < count {
+    let i: Int = repair.written
+    let size: Int = repair.frameSizes.copyAtDefault(index: i)
+    let bytes: List(UInt8) = readFileRange(
+      file: repair.file
+      offset: repair.frameStarts.copyAtDefault(index: i)
+      count: size
+    )
+    if bytes.length() is not size {
+      failRepair(
+        repair: repair
+        reason: "Reading the file failed {byteCountText(
+          bytes: repair.frameStarts.copyAtDefault(index: i)
+        )} into it."
+      )
+      ret
+    }
+    var duration: Int = repair.frameDurations.copyAtDefault(index: i)
+    if i is count - 1 {
+      # the last frame decoded lasts until the last one shown has been shown
+      duration = duration + repair.shift
+    }
+    let wrote: Bool = repair.writer.writePacket(
+      trackIndex: repair.trackIndex
+      bytes: bytes
+      time: repair.frameShown.copyAtDefault(index: i) * repair.slotDuration
+      decodeTime: (repair.frameDecoded.copyAtDefault(index: i) - repair.shift) * repair.slotDuration
+      duration: duration * repair.slotDuration
+      keyframe: repair.frameKeys.copyAtDefault(index: i)
+    )
+    if not wrote {
+      failRepair(repair: repair, reason: "Writing the copy failed: {repair.writer.error}.")
+      ret
+    }
+    repair.written = repair.written + 1
+    repair.bytesWritten = repair.bytesWritten + size
+    spent = spent + size
+  }
+  if repair.written < count {
+    ret
+  }
+  repair.writer.setEditStart(
+    trackIndex: repair.trackIndex
+    start: repair.shift * repair.slotDuration
+  )
+  repair.writer.setEditLength(
+    trackIndex: repair.trackIndex
+    length: repair.totalSlots * repair.slotDuration
+  )
+  if not repair.writer.finish() {
+    repair.writer.file = -1
+    failRepair(repair: repair, reason: "Finishing the copy failed: {repair.writer.error}.")
+    ret
+  }
+  repair.writer.file = -1
+  # the copy's index read back before it gets its name
+  var reader: MediaReader = openMediaReader(path: repair.partial)
+  let videoTrack: Int = reader.videoTrackIndex()
+  var frames: Int = 0
+  if reader.error.length() is 0 and videoTrack >= 0 {
+    frames = reader.sampleCount(trackIndex: videoTrack)
+  }
+  reader.close()
+  if frames is not count {
+    failRepair(repair: repair, reason: "The copy did not read back: {frames} of {count} frames.")
+    ret
+  }
+  unsafe {
+    rae_video_file_close(file: repair.file)
+  }
+  repair.file = -1
+  var answer: Int = -1
+  loop var attempt: Int = 0, attempt < 20 and answer is not 0, ++attempt {
+    unsafe {
+      answer = renameToFree(path: repair.partial, newPath: repair.target)
+    }
+    if answer is not 0 {
+      # the name was taken meanwhile: the next free one
+      repair.target = repairedPathFor(source: repair.source)
+    }
+  }
+  if answer is not 0 {
+    failRepair(
+      repair: repair
+      reason: "The finished copy could not be given its name (error {-answer})."
+    )
+    ret
+  }
+  repair.partial = ""
+  repair.phase = RepairPhase.finished
+}
+
+# Up to `budget` bytes of work: the scan's, then the copy's
+func stepMp4Repair(repair: mod Mp4Repair, budget: view Int) {
+  if repair.phase is RepairPhase.scanning {
+    scanStep(repair: repair, budget: budget)
+  } else if repair.phase is RepairPhase.writing {
+    writeStep(repair: repair, budget: budget)
+  }
+}
+
+# Stops it, its partial file removed; the original is as it was
+func cancelMp4Repair(repair: mod Mp4Repair) {
+  if repair.phase is RepairPhase.scanning or repair.phase is RepairPhase.writing {
+    failRepair(repair: repair, reason: "The repair was canceled.")
+    repair.phase = RepairPhase.canceled
+  }
+}

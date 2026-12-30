@@ -1,0 +1,401 @@
+# video/H264Syntax — the headers of H.264 NAL units read (ITU-T H.264 §7.3): a sequence
+# parameter set (the picture's size, the frame rate and color tags of its VUI, what a slice header
+# needs) and the start of a slice header (which macroblock, the slice's type, its frame number and
+# picture order count). video/Mp4Repair walks a file's media data with them when its index is
+# lost, and video/MediaCheck describes what it found.
+#
+#     if let sequence: H264Sequence = parseH264Sequence(unit: spsBytes) { ... sequence.width ... }
+#     let slice: H264SliceStart = parseH264SliceStart(unit: sliceBytes, sequence: sequence)
+#
+# A unit is given as it is in a file: its one-byte header first, with the 3s that keep it from
+# looking like a start code still in (they are taken out here).
+import Math
+
+# Bits of an unescaped unit, read from the front; `failed` once a read ran past the end
+type H264Bits {
+  bytes: List(UInt8)
+  position: Int = 0
+  failed: Bool = false
+}
+
+func h264Bits(unit: view List(UInt8), from: view Int, count: view Int) ret H264Bits {
+  var bytes: List(UInt8) = List.create(UInt8, cap: max(a: 1, b: count))
+  var zeros: Int = 0
+  let end: Int = min(a: unit.length(), b: from + count)
+  loop var i: Int = from, i < end, ++i {
+    let byte: Int = unit.copyAtDefault(index: i) as Int
+    if zeros >= 2 and byte is 3 {
+      zeros = 0
+    } else {
+      bytes.add(value: byte as UInt8)
+      if byte is 0 {
+        zeros = zeros + 1
+      } else {
+        zeros = 0
+      }
+    }
+  }
+  ret H264Bits { bytes: bytes }
+}
+
+func readBit(this: mod H264Bits) ret Int {
+  if this.position >= this.bytes.length() * 8 {
+    this.failed = true
+    ret 0
+  }
+  let byte: Int = this.bytes.copyAtDefault(index: this.position shr 3) as Int
+  let bit: Int = (byte shr (7 - (this.position bitand 7))) bitand 1
+  this.position = this.position + 1
+  ret bit
+}
+
+func readBits(this: mod H264Bits, count: view Int) ret Int {
+  var value: Int = 0
+  loop var i: Int = 0, i < count, ++i {
+    value = (value shl 1) bitor this.readBit()
+  }
+  ret value
+}
+
+# ue(v): an Exp-Golomb code
+func readUnsigned(this: mod H264Bits) ret Int {
+  var zeros: Int = 0
+  loop this.readBit() is 0 and not this.failed {
+    zeros = zeros + 1
+    if zeros > 31 {
+      this.failed = true
+      ret 0
+    }
+  }
+  ret (1 shl zeros) - 1 + this.readBits(count: zeros)
+}
+
+# se(v)
+func readSigned(this: mod H264Bits) ret Int {
+  let code: Int = this.readUnsigned()
+  if code bitand 1 is 1 {
+    ret (code + 1) / 2
+  }
+  ret -(code / 2)
+}
+
+type H264Sequence {
+  profile: Int
+  level: Int
+  # 0 monochrome, 1 4:2:0, 2 4:2:2, 3 4:4:4
+  chromaFormat: Int = 1
+  separateColourPlanes: Bool = false
+  bitDepth: Int = 8
+  maxFrameNumberBits: Int
+  # 0, 1 or 2 (§8.2.1)
+  pictureOrderType: Int
+  pictureOrderBits: Int = 0
+  referenceFrames: Int = 0
+  widthMacroblocks: Int
+  heightMapUnits: Int
+  framesOnly: Bool
+  # the picture's size, its cropping taken off
+  width: Int
+  height: Int
+  # VUI: the sample aspect ratio (1:1 when not given)
+  aspectNumerator: Int = 1
+  aspectDenominator: Int = 1
+  # VUI color: the code points of ITU-T H.273 (2 unspecified), and full range
+  hasColor: Bool = false
+  primaries: Int = 2
+  transfer: Int = 2
+  matrix: Int = 2
+  fullRange: Bool = false
+  # VUI timing: a frame lasts 2 * unitsInTick / timeScale seconds; 0 when not given
+  unitsInTick: Int = 0
+  timeScale: Int = 0
+  fixedFrameRate: Bool = false
+}
+
+func skipScalingList(bits: mod H264Bits, size: view Int) {
+  var last: Int = 8
+  var next: Int = 8
+  loop var j: Int = 0, j < size and not bits.failed, ++j {
+    if next is not 0 {
+      let delta: Int = bits.readSigned()
+      next = (last + delta + 256) % 256
+    }
+    if next is not 0 {
+      last = next
+    }
+  }
+}
+
+func isHighProfile(profile: view Int) ret Bool {
+  let profiles: List(Int) = {
+    100
+    110
+    122
+    244
+    44
+    83
+    86
+    118
+    128
+    138
+    139
+    134
+    135
+  }
+  ret profiles.contains(value: profile)
+}
+
+func readVui(bits: mod H264Bits, sequence: mod H264Sequence) {
+  if bits.readBit() is 1 {
+    let aspect: Int = bits.readBits(count: 8)
+    let numerators: List(Int) = {
+      1
+      1
+      12
+      10
+      16
+      40
+      24
+      20
+      32
+      80
+      18
+      15
+      64
+      160
+      4
+      3
+      2
+    }
+    let denominators: List(Int) = {
+      1
+      1
+      11
+      11
+      11
+      33
+      11
+      11
+      11
+      33
+      11
+      11
+      33
+      99
+      3
+      2
+      1
+    }
+    if aspect is 255 {
+      sequence.aspectNumerator = bits.readBits(count: 16)
+      sequence.aspectDenominator = bits.readBits(count: 16)
+    } else if aspect >= 1 and aspect <= 16 {
+      sequence.aspectNumerator = numerators.copyAtDefault(index: aspect)
+      sequence.aspectDenominator = denominators.copyAtDefault(index: aspect)
+    }
+  }
+  if bits.readBit() is 1 {
+    let unusedOverscan: Int = bits.readBit()
+  }
+  if bits.readBit() is 1 {
+    let unusedFormat: Int = bits.readBits(count: 3)
+    sequence.fullRange = bits.readBit() is 1
+    if bits.readBit() is 1 {
+      sequence.hasColor = true
+      sequence.primaries = bits.readBits(count: 8)
+      sequence.transfer = bits.readBits(count: 8)
+      sequence.matrix = bits.readBits(count: 8)
+    }
+  }
+  if bits.readBit() is 1 {
+    let unusedTop: Int = bits.readUnsigned()
+    let unusedBottom: Int = bits.readUnsigned()
+  }
+  if bits.readBit() is 1 {
+    sequence.unitsInTick = bits.readBits(count: 32)
+    sequence.timeScale = bits.readBits(count: 32)
+    sequence.fixedFrameRate = bits.readBit() is 1
+  }
+}
+
+# A sequence parameter set (nal_unit_type 7) at `from` in `unit` for `count` bytes; none when it
+# cannot be read or is not one this reads (picture order type 1 is read, but slices of it are not
+# put in order)
+func parseH264Sequence(
+  unit: view List(UInt8)
+  from: view Int
+  count: view Int
+) ret opt H264Sequence {
+  if count < 4 or (unit.copyAtDefault(index: from) as Int) bitand 31 is not 7 {
+    ret none
+  }
+  var bits: H264Bits = h264Bits(unit: unit, from: from + 1, count: count - 1)
+  var sequence: H264Sequence = {
+    profile: bits.readBits(count: 8)
+    level: 0
+    maxFrameNumberBits: 4
+    pictureOrderType: 0
+    widthMacroblocks: 0
+    heightMapUnits: 0
+    framesOnly: true
+    width: 0
+    height: 0
+  }
+  let unusedConstraints: Int = bits.readBits(count: 8)
+  sequence.level = bits.readBits(count: 8)
+  let unusedSequenceId: Int = bits.readUnsigned()
+  if isHighProfile(profile: sequence.profile) {
+    sequence.chromaFormat = bits.readUnsigned()
+    if sequence.chromaFormat is 3 {
+      sequence.separateColourPlanes = bits.readBit() is 1
+    }
+    sequence.bitDepth = bits.readUnsigned() + 8
+    let unusedChromaDepth: Int = bits.readUnsigned()
+    let unusedBypass: Int = bits.readBit()
+    if bits.readBit() is 1 {
+      var lists: Int = 12
+      if sequence.chromaFormat is not 3 {
+        lists = 8
+      }
+      loop var i: Int = 0, i < lists, ++i {
+        if bits.readBit() is 1 {
+          if i < 6 {
+            skipScalingList(bits: bits, size: 16)
+          } else {
+            skipScalingList(bits: bits, size: 64)
+          }
+        }
+      }
+    }
+  }
+  sequence.maxFrameNumberBits = bits.readUnsigned() + 4
+  sequence.pictureOrderType = bits.readUnsigned()
+  if sequence.pictureOrderType is 0 {
+    sequence.pictureOrderBits = bits.readUnsigned() + 4
+  } else if sequence.pictureOrderType is 1 {
+    let unusedAlwaysZero: Int = bits.readBit()
+    let unusedNonReference: Int = bits.readSigned()
+    let unusedTopToBottom: Int = bits.readSigned()
+    let cycle: Int = bits.readUnsigned()
+    loop var i: Int = 0, i < cycle and not bits.failed, ++i {
+      let unusedOffset: Int = bits.readSigned()
+    }
+  }
+  sequence.referenceFrames = bits.readUnsigned()
+  let unusedGaps: Int = bits.readBit()
+  sequence.widthMacroblocks = bits.readUnsigned() + 1
+  sequence.heightMapUnits = bits.readUnsigned() + 1
+  sequence.framesOnly = bits.readBit() is 1
+  if not sequence.framesOnly {
+    let unusedAdaptive: Int = bits.readBit()
+  }
+  let unusedDirect: Int = bits.readBit()
+  var cropLeft: Int = 0
+  var cropRight: Int = 0
+  var cropTop: Int = 0
+  var cropBottom: Int = 0
+  if bits.readBit() is 1 {
+    cropLeft = bits.readUnsigned()
+    cropRight = bits.readUnsigned()
+    cropTop = bits.readUnsigned()
+    cropBottom = bits.readUnsigned()
+  }
+  if bits.readBit() is 1 {
+    readVui(bits: bits, sequence: sequence)
+  }
+  if bits.failed or sequence.maxFrameNumberBits > 16 or sequence.pictureOrderType > 2 {
+    ret none
+  }
+  if sequence.pictureOrderBits > 16 or sequence.widthMacroblocks > 1024 {
+    ret none
+  }
+  var unitX: Int = 1
+  var unitY: Int = 1
+  if sequence.chromaFormat is 1 or sequence.chromaFormat is 2 {
+    unitX = 2
+  }
+  if sequence.chromaFormat is 1 {
+    unitY = 2
+  }
+  var frameHeight: Int = 1
+  if not sequence.framesOnly {
+    frameHeight = 2
+  }
+  sequence.width = sequence.widthMacroblocks * 16 - unitX * (cropLeft + cropRight)
+  sequence.height = frameHeight * sequence.heightMapUnits * 16 - unitY * frameHeight * (cropTop + cropBottom)
+  if sequence.width <= 0 or sequence.height <= 0 {
+    ret none
+  }
+  ret sequence
+}
+
+# The frame rate the VUI gives, as numerator / denominator; 0 / 1 when it gives none
+func h264FrameRate(sequence: view H264Sequence) ret List(Int) {
+  if sequence.unitsInTick <= 0 or sequence.timeScale <= 0 {
+    ret List(Int) { 0, 1 }
+  }
+  ret List(Int) { sequence.timeScale, 2 * sequence.unitsInTick }
+}
+
+# The macroblocks of a whole picture (both fields of a frame)
+func h264Macroblocks(sequence: view H264Sequence) ret Int {
+  var frameHeight: Int = 1
+  if not sequence.framesOnly {
+    frameHeight = 2
+  }
+  ret sequence.widthMacroblocks * sequence.heightMapUnits * frameHeight
+}
+
+# What a slice header begins with (§7.3.3), as far as putting pictures in order needs
+type H264SliceStart {
+  valid: Bool = false
+  firstMacroblock: Int = 0
+  # 0 P, 1 B, 2 I, 3 SP, 4 SI
+  sliceType: Int = 0
+  pictureSet: Int = 0
+  frameNumber: Int = 0
+  field: Bool = false
+  bottomField: Bool = false
+  pictureOrderLow: Int = 0
+}
+
+# A slice's header (nal_unit_type 1 or 5) at `from` in `unit`, read with its sequence; `valid`
+# false when it cannot be read or what it says cannot be
+func parseH264SliceStart(
+  unit: view List(UInt8)
+  from: view Int
+  count: view Int
+  sequence: view H264Sequence
+) ret H264SliceStart {
+  var slice: H264SliceStart = {}
+  let header: Int = unit.copyAtDefault(index: from) as Int
+  let kind: Int = header bitand 31
+  var bits: H264Bits = h264Bits(unit: unit, from: from + 1, count: min(a: count - 1, b: 40))
+  slice.firstMacroblock = bits.readUnsigned()
+  let sliceType: Int = bits.readUnsigned()
+  slice.pictureSet = bits.readUnsigned()
+  if sequence.separateColourPlanes {
+    let unusedPlane: Int = bits.readBits(count: 2)
+  }
+  slice.frameNumber = bits.readBits(count: sequence.maxFrameNumberBits)
+  if not sequence.framesOnly {
+    slice.field = bits.readBit() is 1
+    if slice.field {
+      slice.bottomField = bits.readBit() is 1
+    }
+  }
+  if kind is 5 {
+    let unusedIdrId: Int = bits.readUnsigned()
+  }
+  if sequence.pictureOrderType is 0 {
+    slice.pictureOrderLow = bits.readBits(count: sequence.pictureOrderBits)
+  }
+  slice.sliceType = sliceType % 5
+  slice.valid = not bits.failed and sliceType <= 9 and slice.pictureSet <= 255 and (slice.firstMacroblock < h264Macroblocks(
+    sequence: sequence
+  ))
+  if kind is 5 and slice.sliceType is not 2 and slice.sliceType is not 4 {
+    slice.valid = false
+  }
+  ret slice
+}

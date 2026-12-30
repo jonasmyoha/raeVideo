@@ -1,0 +1,517 @@
+# video/MediaCheck — what is wrong with a media file, in plain words (docs/design.md §5.1).
+#
+#     let check: MediaFileCheck = checkMediaFile(path: "clips/interview.mp4")
+#     if check.state is not MediaFileState.readable { log(check.problems.copyAtDefault(index: 0)) }
+#     if check.repairable { ... video/Mp4Repair ... }
+#
+# It reads the file's top-level boxes and its index (moov) only, so it is quick on a large file.
+# It finds:
+#
+# - no index: the moov box is missing (a writer that stopped before the end puts it last), so no
+#   player can find the pictures; when its media data holds H.264 kept as MP4 keeps it (lengths
+#   before the units), video/Mp4Repair can make a copy with a new index;
+# - a box that runs past the end: the file ends early;
+# - an index whose samples are not all in the file: the data is cut off (a file that plays, but
+#   not to its end);
+# - an index that cannot be read, an empty file, and a file that is not MP4 or MOV at all (what it
+#   looks like instead, when it starts as a known format does).
+#
+# The file is only read.
+import Math
+import Sys
+open media/Mp4
+open video/VideoGlue
+open video/MediaReader
+open video/H264Syntax
+
+enum MediaFileState {
+  readable
+  notFound
+  unreadable
+  empty
+  notMovie
+  noIndex
+  damagedIndex
+  cutOff
+}
+
+type MediaFileCheck {
+  path: String
+  size: Int = 0
+  state: MediaFileState = MediaFileState.readable
+  # what is wrong, each a sentence for a person; empty when nothing is
+  problems: List(String) = {}
+  # video/Mp4Repair can make a playable copy (H.264 found where the index is lost)
+  repairable: Bool = false
+  # "MP4" or "QuickTime" (from the ftyp box), "" when not known
+  container: String = ""
+  # the media data's first byte and the size its box gives (-1 without a media data box)
+  dataStart: Int = -1
+  dataBoxSize: Int = -1
+  # a file with no index whose data holds H.264: its first sequence set and where it is
+  hasH264: Bool = false
+  sequence: opt H264Sequence = none
+  sequenceAt: Int = -1
+  # the samples the index has, and those whose data lies past the file's end
+  videoSamples: Int = 0
+  videoMissing: Int = 0
+  soundSamples: Int = 0
+  soundMissing: Int = 0
+  # a file that is not MP4 or MOV: what it looks like from its first bytes ("a WAV sound file";
+  # "" when that is not known)
+  looksLike: String = ""
+  # the time of the first video sample that is not there, in milliseconds (-1 none)
+  firstMissingMilliseconds: Int = -1
+}
+
+func isTopLevelKind(kind: view String) ret Bool {
+  let kinds: List(String) = {
+    "ftyp"
+    "moov"
+    "mdat"
+    "free"
+    "skip"
+    "wide"
+    "uuid"
+    "pnot"
+    "meta"
+    "moof"
+    "mfra"
+    "styp"
+    "sidx"
+    "junk"
+    "pdin"
+  }
+  loop let known: view String in kinds {
+    if known is kind {
+      ret true
+    }
+  }
+  ret false
+}
+
+func startsWith(bytes: view List(UInt8), at: view Int, magic: view List(Int)) ret Bool {
+  if bytes.length() < at + magic.length() {
+    ret false
+  }
+  loop var i: Int = 0, i < magic.length(), ++i {
+    if bytes.copyAtDefault(index: at + i) as Int is not magic.copyAtDefault(index: i) {
+      ret false
+    }
+  }
+  ret true
+}
+
+# What a file that is not MP4 or MOV looks like, from its first bytes ("" when it is not known)
+func formatOfStart(bytes: view List(UInt8)) ret String {
+  if startsWith(bytes: bytes, at: 0, magic: { 26, 69, 223, 163 }) {
+    ret "a Matroska or WebM file"
+  }
+  if startsWith(bytes: bytes, at: 0, magic: { 82, 73, 70, 70 }) {
+    if startsWith(bytes: bytes, at: 8, magic: { 65, 86, 73, 32 }) {
+      ret "an AVI file"
+    }
+    if startsWith(bytes: bytes, at: 8, magic: { 87, 65, 86, 69 }) {
+      ret "a WAV sound file"
+    }
+    ret "a RIFF file"
+  }
+  if startsWith(bytes: bytes, at: 0, magic: { 6, 14, 43, 52 }) {
+    ret "an MXF file"
+  }
+  if startsWith(bytes: bytes, at: 0, magic: { 137, 80, 78, 71 }) {
+    ret "a PNG picture"
+  }
+  if startsWith(bytes: bytes, at: 0, magic: { 255, 216, 255 }) {
+    ret "a JPEG picture"
+  }
+  if startsWith(bytes: bytes, at: 0, magic: { 71, 73, 70, 56 }) {
+    ret "a GIF picture"
+  }
+  if startsWith(bytes: bytes, at: 0, magic: { 73, 68, 51 }) or startsWith(
+    bytes: bytes
+    at: 0
+    magic: { 255, 251 }
+  ) {
+    ret "an MP3 sound file"
+  }
+  if startsWith(bytes: bytes, at: 0, magic: { 102, 76, 97, 67 }) {
+    ret "a FLAC sound file"
+  }
+  if startsWith(bytes: bytes, at: 0, magic: { 79, 103, 103, 83 }) {
+    ret "an Ogg file"
+  }
+  if startsWith(bytes: bytes, at: 0, magic: { 37, 80, 68, 70 }) {
+    ret "a PDF document"
+  }
+  if startsWith(bytes: bytes, at: 0, magic: { 80, 75, 3, 4 }) {
+    ret "a ZIP archive"
+  }
+  if startsWith(bytes: bytes, at: 0, magic: { 71 }) and bytes.length() > 188 and startsWith(
+    bytes: bytes
+    at: 188
+    magic: { 71 }
+  ) {
+    ret "an MPEG transport stream (.ts, .mts)"
+  }
+  ret ""
+}
+
+# "0:03.4", "24:30.0", "1:02:03.4"
+func clockText(milliseconds: view Int) ret String {
+  let tenths: Int = milliseconds / 100 % 10
+  let seconds: Int = milliseconds / 1000
+  let minutes: Int = seconds / 60
+  let hours: Int = minutes / 60
+  var secondText: String = "{seconds % 60}"
+  if seconds % 60 < 10 {
+    secondText = "0{seconds % 60}"
+  }
+  if hours > 0 {
+    var minuteText: String = "{minutes % 60}"
+    if minutes % 60 < 10 {
+      minuteText = "0{minutes % 60}"
+    }
+    ret "{hours}:{minuteText}:{secondText}.{tenths}"
+  }
+  ret "{minutes}:{secondText}.{tenths}"
+}
+
+func byteCountText(bytes: view Int) ret String {
+  if bytes >= 1024 * 1024 * 1024 {
+    let tenths: Int = bytes * 10 / (1024 * 1024 * 1024)
+    ret "{tenths / 10}.{tenths % 10} GB"
+  }
+  if bytes >= 1024 * 1024 {
+    ret "{bytes / (1024 * 1024)} MB"
+  }
+  if bytes >= 1024 {
+    ret "{bytes / 1024} KB"
+  }
+  ret "{bytes} bytes"
+}
+
+# A unit as MP4 keeps it at `at` in `bytes` (4 bytes of length, then the unit): its length, or 0
+# when what is there cannot be one
+func lengthPrefixedUnit(bytes: view List(UInt8), at: view Int) ret Int {
+  if at + 5 > bytes.length() {
+    ret 0
+  }
+  let length: Int = mp4UInt32(bytes: bytes, at: at)
+  let header: Int = bytes.copyAtDefault(index: at + 4) as Int
+  if length < 2 or length > 64 * 1024 * 1024 or header bitand 128 is not 0 {
+    ret 0
+  }
+  ret length
+}
+
+# The first H.264 sequence set kept with a 4-byte length in `bytes` (a piece of media data that
+# starts at `offset` in the file), followed by a picture set: where it is in the file, else -1
+func findH264Start(check: mod MediaFileCheck, bytes: view List(UInt8), offset: view Int) {
+  loop var at: Int = 0, at + 8 < bytes.length(), ++at {
+    if bytes.copyAtDefault(index: at) as Int is 0 and bytes.copyAtDefault(index: at + 1) as Int is 0 {
+      let length: Int = lengthPrefixedUnit(bytes: bytes, at: at)
+      let header: Int = bytes.copyAtDefault(index: at + 4) as Int
+      if length >= 4 and length <= 512 and header bitand 31 is 7 and header bitand 96 is not 0 {
+        if let sequence: H264Sequence = parseH264Sequence(unit: bytes, from: at + 4, count: length) {
+          let next: Int = at + 4 + length
+          let nextLength: Int = lengthPrefixedUnit(bytes: bytes, at: next)
+          if nextLength > 0 and (bytes.copyAtDefault(index: next + 4) as Int) bitand 31 is 8 {
+            check.hasH264 = true
+            check.sequence = sequence
+            check.sequenceAt = offset + at
+            ret
+          }
+        }
+      }
+    }
+  }
+}
+
+func closeFile(file: view Int) {
+  unsafe {
+    rae_video_file_close(file: file)
+  }
+}
+
+func failCheck(check: mod MediaFileCheck, state: view MediaFileState, problem: view String) {
+  check.state = state
+  check.problems.add(value: copy problem)
+}
+
+# The samples of `track` whose data is not all in a file of `size` bytes
+func samplesPastEnd(track: view Mp4Track, size: view Int) ret Int {
+  var missing: Int = 0
+  loop var i: Int = 0, i < track.sampleSizes.length(), ++i {
+    let end: Int = track.sampleOffsets.copyAtDefault(index: i) + track.sampleSizes.copyAtDefault(
+      index: i
+    )
+    if end > size {
+      missing = missing + 1
+    }
+  }
+  ret missing
+}
+
+func firstPastEnd(track: view Mp4Track, size: view Int) ret Int {
+  loop var i: Int = 0, i < track.sampleSizes.length(), ++i {
+    let end: Int = track.sampleOffsets.copyAtDefault(index: i) + track.sampleSizes.copyAtDefault(
+      index: i
+    )
+    if end > size {
+      ret i
+    }
+  }
+  ret -1
+}
+
+# The index read: the tracks' samples checked against the file's size
+func checkIndex(check: mod MediaFileCheck, file: view Int, moov: view Mp4Box) {
+  let bytes: List(UInt8) = readFileRange(file: file, offset: moov.start, count: moov.size)
+  if bytes.length() is 0 {
+    failCheck(
+      check: check
+      state: MediaFileState.damagedIndex
+      problem: "Its index (moov box) cannot be read from the disk."
+    )
+    ret
+  }
+  let movie: Mp4Movie = parseMp4Movie(moov: bytes)
+  if movie.error.length() > 0 {
+    failCheck(
+      check: check
+      state: MediaFileState.damagedIndex
+      problem: "Its index (moov box) is damaged: {movie.error}."
+    )
+    ret
+  }
+  loop let track: view Mp4Track in movie.tracks {
+    let missing: Int = samplesPastEnd(track: track, size: check.size)
+    if track.handler is "vide" {
+      check.videoSamples = check.videoSamples + track.sampleSizes.length()
+      check.videoMissing = check.videoMissing + missing
+      let first: Int = firstPastEnd(track: track, size: check.size)
+      if first >= 0 and check.firstMissingMilliseconds < 0 {
+        check.firstMissingMilliseconds = track.sampleTimes.copyAtDefault(index: first) * 1000 / max(
+          a: 1
+          b: track.timescale
+        )
+      }
+    } else if track.handler is "soun" {
+      check.soundSamples = check.soundSamples + track.sampleSizes.length()
+      check.soundMissing = check.soundMissing + missing
+    }
+  }
+  if check.videoMissing > 0 or check.soundMissing > 0 {
+    check.state = MediaFileState.cutOff
+    var what: String = ""
+    if check.videoMissing > 0 {
+      what = "{check.videoMissing} of its {check.videoSamples} video frames (from {clockText(
+        milliseconds: check.firstMissingMilliseconds
+      )} on)"
+    }
+    if check.soundMissing > 0 {
+      if what.length() > 0 {
+        what = "{what} and "
+      }
+      what = "{what}{check.soundMissing} of its {check.soundSamples} sound packets"
+    }
+    check.problems.add(
+      value: "The file ends before its data does: {what} are not in it. What is there plays, up to where it stops."
+    )
+  }
+}
+
+func checkMediaFile(path: view String) ret MediaFileCheck {
+  var check: MediaFileCheck = { path: copy path }
+  let pathZ: List(UInt8) = textBytesZ(text: path)
+  var file: Int = -1
+  unsafe {
+    file = rae_video_file_open(pathZ: pathZ.data)
+    if file >= 0 {
+      check.size = rae_video_file_size(file: file)
+    }
+  }
+  if file < 0 {
+    if Sys.exists(path: path) {
+      failCheck(
+        check: check
+        state: MediaFileState.unreadable
+        problem: "The file cannot be read: no permission, or its disk has a problem."
+      )
+    } else {
+      failCheck(
+        check: check
+        state: MediaFileState.notFound
+        problem: "The file is not there: it was moved or renamed, or its disk is not connected."
+      )
+    }
+    ret check
+  }
+  if check.size is 0 {
+    closeFile(file: file)
+    failCheck(check: check, state: MediaFileState.empty, problem: "The file is empty (0 bytes).")
+    ret check
+  }
+  let head: List(UInt8) = readFileRange(file: file, offset: 0, count: min(a: 512, b: check.size))
+  var firstKind: String = ""
+  if head.length() >= 8 {
+    firstKind = mp4Text(bytes: head, at: 4, count: 4)
+  }
+  if not isTopLevelKind(kind: firstKind) {
+    closeFile(file: file)
+    let format: String = formatOfStart(bytes: head)
+    check.looksLike = format
+    if format.length() > 0 {
+      failCheck(
+        check: check
+        state: MediaFileState.notMovie
+        problem: "This is {format}, not an MP4 or MOV file; the editor does not read it as video."
+      )
+    } else {
+      failCheck(
+        check: check
+        state: MediaFileState.notMovie
+        problem: "This is not an MP4 or MOV file (it does not start with the boxes those have), so the editor cannot read it."
+      )
+    }
+    ret check
+  }
+  var offset: Int = 0
+  var moov: Mp4Box = { kind: "", start: 0, headerSize: 0, size: 0 }
+  var endsEarly: String = ""
+  loop offset + 8 <= check.size {
+    let header: List(UInt8) = readFileRange(
+      file: file
+      offset: offset
+      count: min(a: 16, b: check.size - offset)
+    )
+    var box: Mp4Box = mp4BoxAt(bytes: header, at: 0, end: check.size - offset)
+    if box.kind is "" {
+      # a 32-bit size of 0 is a box to the end of the file; a size past the end is cut off
+      let stated: Int = mp4UInt32(bytes: header, at: 0)
+      let kind: String = mp4Text(bytes: header, at: 4, count: 4)
+      if not isTopLevelKind(kind: kind) {
+        break
+      }
+      box = { kind: kind, start: 0, headerSize: 8, size: check.size - offset }
+      if stated is 1 and header.length() >= 16 {
+        box.headerSize = 16
+        let large: Int = mp4UInt64(bytes: header, at: 8)
+        if large > check.size - offset {
+          endsEarly = "Its {kind} box should be {byteCountText(bytes: large)}, but the file stops {byteCountText(
+            bytes: check.size - offset
+          )} into it: the file ends early."
+        }
+      } else if stated > check.size - offset {
+        endsEarly = "Its {kind} box should be {byteCountText(bytes: stated)}, but the file stops {byteCountText(
+          bytes: check.size - offset
+        )} into it: the file ends early."
+      }
+    }
+    box.start = offset
+    if box.kind is "ftyp" and header.length() >= 12 {
+      let brand: String = mp4Text(bytes: header, at: 8, count: 4)
+      check.container = "MP4"
+      if brand is "qt  " {
+        check.container = "QuickTime"
+      }
+    }
+    if box.kind is "moov" {
+      moov = box
+    }
+    if box.kind is "mdat" {
+      check.dataStart = offset + box.headerSize
+      check.dataBoxSize = box.size
+      let following: Int = check.size - offset
+      # a writer that stopped leaves the size it wrote first (the header's own, or 0)
+      if box.size <= box.headerSize and following > box.headerSize + 1024 and moov.kind is "" {
+        box.size = following
+        check.dataBoxSize = 0
+      }
+    }
+    if box.size <= 0 {
+      break
+    }
+    offset = offset + box.size
+  }
+  if moov.kind is "" {
+    check.state = MediaFileState.noIndex
+    check.problems.add(
+      value: "The file has no index (its moov box is missing), so no player can find its pictures or sound. This happens when an export or a copy stops before it is finished."
+    )
+    if check.dataStart >= 0 and check.dataBoxSize is 0 {
+      check.problems.add(
+        value: "Its media data box was never given its real size: {byteCountText(
+          bytes: check.size - check.dataStart
+        )} of data follow it."
+      )
+    } else if endsEarly.length() > 0 {
+      check.problems.add(value: endsEarly)
+    }
+    if check.dataStart >= 0 {
+      let probe: List(UInt8) = readFileRange(
+        file: file
+        offset: check.dataStart
+        count: min(a: 4 * 1024 * 1024, b: check.size - check.dataStart)
+      )
+      findH264Start(check: check, bytes: probe, offset: check.dataStart)
+    }
+    if check.hasH264 {
+      check.repairable = true
+      if let sequence: view H264Sequence = check.sequence {
+        check.problems.add(
+          value: "Its pictures are still in it (H.264, {sequence.width}x{sequence.height}): a copy with a new index can be made. The sound is not recovered."
+        )
+      }
+    } else {
+      check.problems.add(
+        value: "Its pictures cannot be recovered here: no H.264 settings (a sequence parameter set) were found at the start of its data. Some writers keep those only in the index that is missing; a repair would need another file made the same way."
+      )
+    }
+    closeFile(file: file)
+    ret check
+  }
+  if moov.start + moov.size > check.size {
+    closeFile(file: file)
+    failCheck(
+      check: check
+      state: MediaFileState.damagedIndex
+      problem: "The file ends inside its index (moov box), so it cannot be read."
+    )
+    ret check
+  }
+  checkIndex(check: check, file: file, moov: moov)
+  if endsEarly.length() > 0 and check.state is MediaFileState.readable {
+    check.state = MediaFileState.cutOff
+    check.problems.add(value: endsEarly)
+  }
+  closeFile(file: file)
+  ret check
+}
+
+# A short name of the state, for a list
+func mediaFileStateText(state: view MediaFileState) ret String {
+  if state is MediaFileState.readable {
+    ret "readable"
+  }
+  if state is MediaFileState.notFound {
+    ret "not found"
+  }
+  if state is MediaFileState.unreadable {
+    ret "cannot be read"
+  }
+  if state is MediaFileState.empty {
+    ret "empty"
+  }
+  if state is MediaFileState.notMovie {
+    ret "unsupported format"
+  }
+  if state is MediaFileState.noIndex {
+    ret "no index"
+  }
+  if state is MediaFileState.damagedIndex {
+    ret "damaged index"
+  }
+  ret "cut off"
+}

@@ -381,6 +381,69 @@ the output transform) in `packages/video`, built on Rae's `lib/color`, and the
 grading and compositing graph in `mediaeditor`; V5 in `mediaeditor`; V6 in
 `packages/video`.
 
+### 5.1 Broken files: checking them, and a copy with a new index
+
+A program that imports media wants to say plainly what is wrong with a file
+that does not open, and to save what can be saved. Two V2 modules do it; both
+only read the file they are given.
+
+**`video/MediaCheck`**: `checkMediaFile(path)` reads the top-level boxes and the
+index (moov) only, so it is quick on a large file, and gives a state and
+sentences for a person:
+
+- **no index:** no moov. A writer that stops early (an export, a copy, a camera
+  losing power) has written the media data but not the index, which MP4 and
+  MOV writers put last. The media data box often still has the size it was
+  given at the start (its header's own, or 0). When the data begins with H.264
+  kept as MP4 keeps it (each NAL unit after its 4-byte length) and its sequence
+  and picture parameter sets are there, the file is **repairable**;
+- **the file ends early:** a box says it is longer than what is left;
+- **cut off:** the index is whole but some of its samples lie past the end: how
+  many video frames and sound packets, and from when; what is there plays;
+- **a damaged index**, an **empty** file, a file **not found** or **not
+  readable**, and a file that is **not MP4 or MOV** (what it is instead when it
+  starts as a known format does: Matroska, AVI, WAV, MXF, MPEG-TS, pictures,
+  MP3, ...).
+
+**`video/Mp4Repair`**: a copy with a new index, H.264 video only (first
+version):
+
+1. **Scan.** From the first sequence set, unit after unit by their lengths,
+   each header checked (`video/H264Syntax`: the unit's type and reference flag,
+   a slice header's first macroblock, slice type and picture set). Where what
+   follows cannot be a unit, it is other data (a chunk of sound): the scan looks
+   for the next place where three units follow one another. Units become frames
+   (a slice at macroblock 0 starts one, with the parameter sets and SEI before
+   it); slices without their frame's start, frames before the first IDR, and a
+   frame the file stops inside are left out and counted.
+2. **Order.** Each run of frames from one IDR to the next is put in the order it
+   is shown, by picture order count (§8.2.1 of H.264). Counts that skip leave a
+   gap in the time: every frame after it stays at its time and the frame before
+   it is held, so a copy compared against an edit's timeline stays in step. A
+   frame number that skips is a reference frame lost. Both are reported, with
+   frame numbers and timecode.
+3. **Copy.** The frames, unchanged, through `MediaWriter` into a new MP4: the
+   frame rate from the stream's VUI, else the caller's, else 25 fps (and the
+   summary says to check it); IDR frames are sync samples; the reorder delay is
+   an edit's start.
+
+Safety: the copy is written to `<target>.partial`, a name made only when it is
+free (`Files`' createNew), and renamed to the target (`<name>_repaired.mp4`, or
+`... _repaired 2.mp4`) only when its index reads back, without replacing a file
+of that name (`renameToFree`). A failed or canceled repair removes its partial
+file. The work runs in steps of a byte budget, so a program's frames go on;
+`mp4RepairProgress` and `mp4RepairSummary` (`video/Mp4RepairSummary`) say how
+far it is and what was and was not recovered.
+
+Not yet: the sound (AAC packets have no length prefix; finding their bounds
+without the index needs the AAC bitstream read), HEVC and ProRes, and streams
+whose parameter sets are only in the lost index (some writers, Apple's among
+them, keep them nowhere else: a repair would need a reference file from the
+same camera or encoder). Tests: `tests/repair` makes its broken files from the
+generated `counter709.mp4` and checks the copy frame by frame and that the
+source's SHA-256 is unchanged; `tools/checkRepairedFiles.sh` has ffprobe,
+ffmpeg and AVFoundation read the copies.
+
 ---
 
 ## 6. Time, seeking and sync with audio

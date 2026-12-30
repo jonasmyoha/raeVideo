@@ -1,0 +1,473 @@
+# video/MediaCheck and video/Mp4Repair (docs/design.md §5.1) on broken files made here from the
+# generated tests/media/counter709.mp4 (H.264 High with B-frames, 90 frames at 29.97 fps, a tone):
+#
+# - noIndex: the moov left out, the mdat's size the 16 a writer that stopped leaves: no index,
+#   repairable; repaired, the copy has the same 90 frames, byte for byte, at the same times, and the
+#   source's SHA-256 is as before; a second repair gets the next free name (the first is not
+#   replaced); a repair canceled while it writes leaves no file;
+# - noIndexGap: the same with five frames' bytes cut out of the middle: the gap is reported and
+#   every frame after it keeps its time;
+# - noIndexEnd: the same, cut short: what is whole is recovered, the cut frame left out;
+# - cutOff: the moov first (offsets moved), then the data cut short: an index whose data is cut off;
+# - notMovie (a WAV header), text, empty: described, not repairable.
+import Sys
+open media/Mp4
+open media/MediaTime
+open crypto/FileHash
+open video/VideoGlue
+open video/MediaReader
+open video/MediaCheck
+open video/Mp4Repair
+open video/Mp4RepairSummary
+
+const folder: String = "build/repairTest"
+
+func readWhole(path: view String) ret List(UInt8) {
+  let pathZ: List(UInt8) = textBytesZ(text: path)
+  var bytes: List(UInt8) = {}
+  unsafe {
+    let file: Int = rae_video_file_open(pathZ: pathZ.data)
+    if file >= 0 {
+      bytes = readFileRange(file: file, offset: 0, count: rae_video_file_size(file: file))
+      rae_video_file_close(file: file)
+    }
+  }
+  ret bytes
+}
+
+func writeWhole(path: view String, bytes: view List(UInt8)) {
+  let pathZ: List(UInt8) = textBytesZ(text: path)
+  unsafe {
+    let file: Int = rae_video_file_create(pathZ: pathZ.data)
+    if file >= 0 {
+      if bytes.length() > 0 {
+        let unusedWrote: Int = rae_video_file_write_at(
+          file: file
+          bytes: bytes.data
+          count: bytes.length()
+          offset: 0
+        )
+      }
+      rae_video_file_close(file: file)
+    }
+  }
+}
+
+func addRange(
+  bytes: mod List(UInt8)
+  from: view List(UInt8)
+  start: view Int
+  end: view Int
+) {
+  loop var i: Int = start, i < end, ++i {
+    bytes.add(value: from.copyAtDefault(index: i))
+  }
+}
+
+func putU32(bytes: mod List(UInt8), at: view Int, value: view Int) {
+  loop var i: Int = 0, i < 4, ++i {
+    bytes.set(index: at + i, value: ((value shr (24 - 8 * i)) bitand 255) as UInt8)
+  }
+}
+
+func putU64(bytes: mod List(UInt8), at: view Int, value: view Int) {
+  putU32(bytes: bytes, at: at, value: value shr 32)
+  putU32(bytes: bytes, at: at + 4, value: value bitand 4294967295)
+}
+
+# Every chunk offset (stco, co64) under [from, end) of a moov moved by `delta`
+func moveOffsets(
+  bytes: mod List(UInt8)
+  from: view Int
+  end: view Int
+  delta: view Int
+) {
+  var at: Int = from
+  loop at < end {
+    let box: Mp4Box = mp4BoxAt(bytes: bytes, at: at, end: end)
+    if box.kind is "" {
+      ret
+    }
+    let body: Int = box.start + box.headerSize
+    if box.kind is "trak" or box.kind is "mdia" or box.kind is "minf" or box.kind is "stbl" {
+      moveOffsets(
+        bytes: bytes
+        from: body
+        end: box.start + box.size
+        delta: delta
+      )
+    } else if box.kind is "stco" {
+      let count: Int = mp4UInt32(bytes: bytes, at: body + 4)
+      loop var i: Int = 0, i < count, ++i {
+        let place: Int = body + 8 + 4 * i
+        putU32(bytes: bytes, at: place, value: mp4UInt32(bytes: bytes, at: place) + delta)
+      }
+    } else if box.kind is "co64" {
+      let count: Int = mp4UInt32(bytes: bytes, at: body + 4)
+      loop var i: Int = 0, i < count, ++i {
+        let place: Int = body + 8 + 8 * i
+        putU64(bytes: bytes, at: place, value: mp4UInt64(bytes: bytes, at: place) + delta)
+      }
+    }
+    at = box.start + box.size
+  }
+}
+
+func hexOf(bytes: view List(UInt8)) ret String {
+  let digits: String = "0123456789abcdef"
+  var text: String = ""
+  loop let byte: UInt8 in bytes {
+    let value: Int = byte as Int
+    text = "{text}{digits.sub(start: value shr 4, len: 1)}{digits.sub(
+      start: value bitand 15
+      len: 1
+    )}"
+  }
+  ret text
+}
+
+# The sequence and picture sets of an avcC, each after its length in 4 bytes
+func parameterSetsOf(config: view List(UInt8)) ret List(UInt8) {
+  var units: List(UInt8) = {}
+  var at: Int = 5
+  loop var kind: Int = 0, kind < 2, ++kind {
+    let count: Int = (config.copyAtDefault(index: at) as Int) bitand 31
+    at = at + 1
+    loop var i: Int = 0, i < count, ++i {
+      let length: Int = mp4UInt16(bytes: config, at: at)
+      units.add(value: 0)
+      units.add(value: 0)
+      units.add(value: (length shr 8) as UInt8)
+      units.add(value: (length bitand 255) as UInt8)
+      addRange(
+        bytes: units
+        from: config
+        start: at + 2
+        end: at + 2 + length
+      )
+      at = at + 2 + length
+    }
+  }
+  ret units
+}
+
+func describe(name: view String) {
+  let check: MediaFileCheck = checkMediaFile(path: "{folder}/{name}")
+  log("{name}: {mediaFileStateText(state: check.state)}, repairable {check.repairable}")
+  loop let problem: view String in check.problems {
+    log("  {problem}")
+  }
+}
+
+# The broken files, from the generated clip's boxes
+func makeFiles() {
+  let source: List(UInt8) = readWhole(path: "tests/media/counter709.mp4")
+  var ftyp: Mp4Box = { kind: "", start: 0, headerSize: 0, size: 0 }
+  var moov: Mp4Box = { kind: "", start: 0, headerSize: 0, size: 0 }
+  var mdat: Mp4Box = { kind: "", start: 0, headerSize: 0, size: 0 }
+  var at: Int = 0
+  loop at < source.length() {
+    let box: Mp4Box = mp4BoxAt(bytes: source, at: at, end: source.length())
+    if box.kind is "" {
+      break
+    }
+    if box.kind is "ftyp" {
+      ftyp = box
+    } else if box.kind is "moov" {
+      moov = box
+    } else if box.kind is "mdat" {
+      mdat = box
+    }
+    at = box.start + box.size
+  }
+  let body: Int = mdat.start + mdat.headerSize
+  # no index: ftyp, then the mdat with the 64-bit size of its own header
+  var noIndex: List(UInt8) = {}
+  addRange(
+    bytes: noIndex
+    from: source
+    start: ftyp.start
+    end: ftyp.start + ftyp.size
+  )
+  noIndex.add(value: 0)
+  noIndex.add(value: 0)
+  noIndex.add(value: 0)
+  noIndex.add(value: 1)
+  noIndex.add(value: 109)
+  noIndex.add(value: 100)
+  noIndex.add(value: 97)
+  noIndex.add(value: 116)
+  loop var i: Int = 0, i < 7, ++i {
+    noIndex.add(value: 0)
+  }
+  noIndex.add(value: 16)
+  # the parameter sets put before each keyframe, as many writers keep them (Apple's keeps them only
+  # in the index, which is what is lost)
+  var reader: MediaReader = openMediaReader(path: "tests/media/counter709.mp4")
+  let track: Mp4Track = reader.track(trackIndex: reader.videoTrackIndex())
+  reader.close()
+  let prefix: List(UInt8) = parameterSetsOf(config: track.codecConfig)
+  var keyStarts: List(Int) = {}
+  loop var i: Int = 0, i < track.sampleOffsets.length(), ++i {
+    if trackSampleIsKeyframe(track: track, sampleIndex: i) {
+      keyStarts.add(value: track.sampleOffsets.copyAtDefault(index: i))
+    }
+  }
+  # where each byte of the data went
+  var moved: List(Int) = {}
+  loop var at: Int = body, at < mdat.start + mdat.size, ++at {
+    if keyStarts.contains(value: at) {
+      addRange(
+        bytes: noIndex
+        from: prefix
+        start: 0
+        end: prefix.length()
+      )
+    }
+    moved.add(value: noIndex.length())
+    noIndex.add(value: source.copyAtDefault(index: at))
+  }
+  writeWhole(path: "{folder}/noIndex.mp4", bytes: noIndex)
+  # cut short at two thirds
+  var cut: List(UInt8) = {}
+  addRange(
+    bytes: cut
+    from: noIndex
+    start: 0
+    end: noIndex.length() * 2 / 3
+  )
+  writeWhole(path: "{folder}/noIndexEnd.mp4", bytes: cut)
+  # five frames (40 to 44 in decode order) cut out of the middle
+  let gapStart: Int = moved.copyAtDefault(
+    index: track.sampleOffsets.copyAtDefault(index: 40) - body
+  )
+  let gapEnd: Int = moved.copyAtDefault(index: track.sampleOffsets.copyAtDefault(index: 45) - body)
+  var gap: List(UInt8) = {}
+  addRange(
+    bytes: gap
+    from: noIndex
+    start: 0
+    end: gapStart
+  )
+  addRange(
+    bytes: gap
+    from: noIndex
+    start: gapEnd
+    end: noIndex.length()
+  )
+  writeWhole(path: "{folder}/noIndexGap.mp4", bytes: gap)
+  # the index first, its offsets moved past it, then the data, cut short at three quarters
+  var fast: List(UInt8) = {}
+  addRange(
+    bytes: fast
+    from: source
+    start: ftyp.start
+    end: ftyp.start + ftyp.size
+  )
+  let moovAt: Int = fast.length()
+  addRange(
+    bytes: fast
+    from: source
+    start: moov.start
+    end: moov.start + moov.size
+  )
+  moveOffsets(
+    bytes: fast
+    from: moovAt + moov.headerSize
+    end: moovAt + moov.size
+    delta: fast.length() - mdat.start
+  )
+  addRange(
+    bytes: fast
+    from: source
+    start: mdat.start
+    end: mdat.start + mdat.size * 3 / 4
+  )
+  writeWhole(path: "{folder}/cutOff.mp4", bytes: fast)
+  # a WAV header, a text file, an empty file
+  var wave: List(UInt8) = {
+    82
+    73
+    70
+    70
+    36
+    0
+    0
+    0
+    87
+    65
+    86
+    69
+  }
+  loop var i: Int = 0, i < 64, ++i {
+    wave.add(value: 0)
+  }
+  writeWhole(path: "{folder}/notMovie.mp4", bytes: wave)
+  var text: List(UInt8) = {}
+  let words: String = "These are notes, not a movie."
+  loop var i: Int = 0, i < words.length(), ++i {
+    text.add(value: words.byteAt(index: i) as UInt8)
+  }
+  writeWhole(path: "{folder}/text.mov", bytes: text)
+  writeWhole(path: "{folder}/empty.mp4", bytes: {})
+}
+
+# The clip's stream does not say its frame rate: the caller's 30000 / 1001 is taken
+func runRepair(source: view String, budget: view Int) ret Mp4Repair {
+  var repair: Mp4Repair = startMp4Repair(
+    source: source
+    target: ""
+    rateNumerator: 30000
+    rateDenominator: 1001
+  )
+  var steps: Int = 0
+  var last: Float = 0.0
+  var forward: Bool = true
+  loop (repair.phase is RepairPhase.scanning or repair.phase is RepairPhase.writing) and steps < 100000 {
+    stepMp4Repair(repair: repair, budget: budget)
+    let progress: Float = mp4RepairProgress(repair: repair)
+    if progress < last {
+      forward = false
+    }
+    last = progress
+    steps = steps + 1
+  }
+  log("  {steps > 10} steps, progress only forward {forward}, at the end {last}")
+  ret repair
+}
+
+# The copy's frames against the clip's: bytes, keyframes and times (as seconds)
+func compareFrames(copyPath: view String, skipFrom: view Int, skipCount: view Int) {
+  var original: MediaReader = openMediaReader(path: "tests/media/counter709.mp4")
+  var repaired: MediaReader = openMediaReader(path: copyPath)
+  let originalTrack: Int = original.videoTrackIndex()
+  let repairedTrack: Int = repaired.videoTrackIndex()
+  let count: Int = repaired.sampleCount(trackIndex: repairedTrack)
+  var sameBytes: Int = 0
+  var sameTime: Int = 0
+  var sameKey: Int = 0
+  loop var i: Int = 0, i < count, ++i {
+    var j: Int = i
+    if i >= skipFrom {
+      j = i + skipCount
+    }
+    let mine: MediaPacket = repaired.readPacket(trackIndex: repairedTrack, sampleIndex: i)
+    let theirs: MediaPacket = original.readPacket(trackIndex: originalTrack, sampleIndex: j)
+    # a keyframe of the copy has the parameter sets put before it here, then the original's bytes
+    let extra: Int = mine.bytes.length() - theirs.bytes.length()
+    var equal: Bool = extra is 0 or (theirs.keyframe and extra > 0 and extra < 256)
+    loop var k: Int = 0, k < theirs.bytes.length() and equal, ++k {
+      if mine.bytes.copyAtDefault(index: extra + k) is not theirs.bytes.copyAtDefault(index: k) {
+        equal = false
+      }
+    }
+    if equal {
+      sameBytes = sameBytes + 1
+    }
+    let left: Int = mine.presentationTime.value * mine.presentationTime.timebase.numerator * theirs.presentationTime.timebase.denominator
+    let right: Int = theirs.presentationTime.value * theirs.presentationTime.timebase.numerator * mine.presentationTime.timebase.denominator
+    if left is right {
+      sameTime = sameTime + 1
+    }
+    if mine.keyframe is theirs.keyframe {
+      sameKey = sameKey + 1
+    }
+  }
+  log(
+    "  the copy: {count} frames; the same bytes {sameBytes}, the same time shown {sameTime}, the same keyframe flag {sameKey}"
+  )
+  original.close()
+  repaired.close()
+}
+
+func main() ret Int {
+  let unusedMade: Bool = Sys.makeDir(path: "build")
+  let unusedFolder: Bool = Sys.makeDir(path: folder)
+  # what an earlier run left
+  let names: List(String) = {
+    "noIndex_repaired.mp4"
+    "noIndex_repaired 2.mp4"
+    "noIndex_repaired 3.mp4"
+    "noIndexEnd_repaired.mp4"
+    "noIndexGap_repaired.mp4"
+  }
+  loop let name: view String in names {
+    let unusedDeleted: Bool = Sys.delete(path: "{folder}/{name}")
+  }
+  makeFiles()
+  let checked: List(String) = {
+    "noIndex.mp4"
+    "noIndexEnd.mp4"
+    "cutOff.mp4"
+    "notMovie.mp4"
+    "text.mov"
+    "empty.mp4"
+    "missing.mp4"
+  }
+  loop let name: view String in checked {
+    describe(name: name)
+  }
+  let fine: MediaFileCheck = checkMediaFile(path: "tests/media/counter709.mp4")
+  log("counter709.mp4: {mediaFileStateText(state: fine.state)}, {fine.problems.length()} problems")
+  # the repair, in small steps
+  let source: String = "{folder}/noIndex.mp4"
+  let before: String = hexOf(bytes: sha256OfFile(path: source))
+  log("repairing noIndex.mp4")
+  let repair: Mp4Repair = runRepair(source: source, budget: 2048)
+  log("  {nameOf(path: repair.target)}: {repair.phase is RepairPhase.finished}")
+  loop let line: view String in mp4RepairSummary(repair: repair) {
+    log("  {line}")
+  }
+  compareFrames(copyPath: repair.target, skipFrom: 1000, skipCount: 0)
+  let after: String = hexOf(bytes: sha256OfFile(path: source))
+  log(
+    "  the original's SHA-256 is as before: {before is after}; no partial file left: {not Sys.exists(
+      path: "{repair.target}.partial"
+    )}"
+  )
+  let firstCopy: String = hexOf(bytes: sha256OfFile(path: repair.target))
+  log("repairing it again")
+  let again: Mp4Repair = runRepair(source: source, budget: 1024 * 1024)
+  log(
+    "  {nameOf(path: again.target)}: {again.phase is RepairPhase.finished}; the first copy as it was: {hexOf(
+      bytes: sha256OfFile(path: repair.target)
+    ) is firstCopy}"
+  )
+  log("canceled while writing")
+  var canceled: Mp4Repair = startMp4Repair(source: source, target: "")
+  let canceledTarget: String = canceled.target
+  loop canceled.phase is RepairPhase.scanning {
+    stepMp4Repair(repair: canceled, budget: 1024 * 1024)
+  }
+  stepMp4Repair(repair: canceled, budget: 1)
+  let wasWriting: Bool = canceled.phase is RepairPhase.writing and Sys.exists(
+    path: "{canceledTarget}.partial"
+  )
+  cancelMp4Repair(repair: canceled)
+  log(
+    "  it was writing {wasWriting}; canceled {canceled.phase is RepairPhase.canceled}; no partial file {not Sys.exists(
+      path: "{canceledTarget}.partial"
+    )}, no copy {not Sys.exists(path: canceledTarget)}; the original as before {hexOf(
+      bytes: sha256OfFile(path: source)
+    ) is before}"
+  )
+  loop let line: view String in mp4RepairSummary(repair: canceled) {
+    log("  {line}")
+  }
+  log("repairing noIndexGap.mp4 (frames 40 to 44 cut out)")
+  let gap: Mp4Repair = runRepair(source: "{folder}/noIndexGap.mp4", budget: 4096)
+  loop let line: view String in mp4RepairSummary(repair: gap) {
+    log("  {line}")
+  }
+  compareFrames(copyPath: gap.target, skipFrom: 40, skipCount: 5)
+  log("repairing noIndexEnd.mp4 (cut short)")
+  let end: Mp4Repair = runRepair(source: "{folder}/noIndexEnd.mp4", budget: 4096)
+  loop let line: view String in mp4RepairSummary(repair: end) {
+    log("  {line}")
+  }
+  compareFrames(copyPath: end.target, skipFrom: 1000, skipCount: 0)
+  log("repairing a file with its index")
+  let refused: Mp4Repair = startMp4Repair(source: "tests/media/counter709.mp4", target: "")
+  log("  {refused.phase is RepairPhase.failed}: {refused.error}")
+  ret 0
+}

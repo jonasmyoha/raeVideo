@@ -1,0 +1,50 @@
+noIndex.mp4: no index, repairable true
+  The file has no index (its moov box is missing), so no player can find its pictures or sound. This happens when an export or a copy stops before it is finished.
+  Its media data box was never given its real size: 23 KB of data follow it.
+  Its pictures are still in it (H.264, 320x180): a copy with a new index can be made. The sound is not recovered.
+noIndexEnd.mp4: no index, repairable true
+  The file has no index (its moov box is missing), so no player can find its pictures or sound. This happens when an export or a copy stops before it is finished.
+  Its media data box was never given its real size: 15 KB of data follow it.
+  Its pictures are still in it (H.264, 320x180): a copy with a new index can be made. The sound is not recovered.
+cutOff.mp4: cut off, repairable false
+  The file ends before its data does: 36 of its 90 video frames (from 0:01.8 on) are not in it. What is there plays, up to where it stops.
+notMovie.mp4: unsupported format, repairable false
+  This is a WAV sound file, not an MP4 or MOV file; the editor does not read it as video.
+text.mov: unsupported format, repairable false
+  This is not an MP4 or MOV file (it does not start with the boxes those have), so the editor cannot read it.
+empty.mp4: empty, repairable false
+  The file is empty (0 bytes).
+missing.mp4: not found, repairable false
+  The file is not there: it was moved or renamed, or its disk is not connected.
+counter709.mp4: readable, 0 problems
+repairing noIndex.mp4
+  true steps, progress only forward true, at the end 1
+  noIndex_repaired.mp4: true
+  Recovered 90 video frames (0:03.0) at 29.97 fps, the rate it was given (the stream does not say its own), copied unchanged, 4 of them keyframes.
+  No frame is missing between the first and the last.
+  No sound: 9 KB of other data between the pictures (3 pieces, most likely the sound) was not recovered.
+  the copy: 90 frames; the same bytes 90, the same time shown 90, the same keyframe flag 90
+  the original's SHA-256 is as before: true; no partial file left: true
+repairing it again
+  false steps, progress only forward true, at the end 1
+  noIndex_repaired 2.mp4: true; the first copy as it was: true
+canceled while writing
+  it was writing true; canceled true; no partial file true, no copy true; the original as before true
+  The repair was canceled.
+  The original file was not changed, and no copy was left behind.
+repairing noIndexGap.mp4 (frames 40 to 44 cut out)
+  true steps, progress only forward true, at the end 1
+  Recovered 85 video frames (0:03.0) at 29.97 fps, the rate it was given (the stream does not say its own), copied unchanged, 4 of them keyframes.
+  5 frames are missing (1 from frame 38 (00:00:01:08), 1 from frame 40 (00:00:01:10), 2 from frame 42 (00:00:01:12), 1 from frame 45 (00:00:01:15)): the frame before each gap is held, so every frame after it keeps its time.
+  4 reference frames are missing, so pictures after them may show errors until the next keyframe.
+  No sound: 9 KB of other data between the pictures (3 pieces, most likely the sound) was not recovered.
+  the copy: 85 frames; the same bytes 85, the same time shown 85, the same keyframe flag 85
+repairing noIndexEnd.mp4 (cut short)
+  false steps, progress only forward true, at the end 1
+  Recovered 35 video frames (0:01.2) at 29.97 fps, the rate it was given (the stream does not say its own), copied unchanged, 2 of them keyframes.
+  3 frames are missing (3 from frame 34 (00:00:01:04)): the frame before each gap is held, so every frame after it keeps its time.
+  The file stops inside its last frame, which was left out.
+  No sound: 9 KB of other data between the pictures (3 pieces, most likely the sound) was not recovered.
+  the copy: 35 frames; the same bytes 35, the same time shown 35, the same keyframe flag 35
+repairing a file with its index
+  true: This file has its index: it needs no repair.

@@ -1,0 +1,187 @@
+# video/Mp4RepairSummary — how far a repair (video/Mp4Repair) is, and what it recovered and what
+# it did not, a sentence each for a person: frames and their length, the frame rate and where it
+# came from, frames missing (where, as frame numbers and timecode), frames left out, and the sound
+# not recovered.
+import Math
+open video/MediaCheck
+open video/Mp4Repair
+
+# 0 to 1: the scan (which reads little) is the first tenth, the copy the rest
+func mp4RepairProgress(repair: view Mp4Repair) ret Float {
+  if repair.phase is RepairPhase.finished {
+    ret 1.0
+  }
+  if repair.phase is RepairPhase.writing {
+    ret 0.1 + 0.9 * repair.bytesWritten as Float / max(a: 1, b: repair.bytesToWrite) as Float
+  }
+  if repair.phase is RepairPhase.scanning {
+    var at: Int = repair.position
+    if repair.searchFrom >= 0 {
+      at = repair.searchFrom
+    }
+    ret 0.1 * at as Float / max(a: 1, b: repair.fileSize) as Float
+  }
+  ret 0.0
+}
+
+func slotMilliseconds(repair: view Mp4Repair, slots: view Int) ret Int {
+  ret slots * repair.rateDenominator * 1000 / max(a: 1, b: repair.rateNumerator)
+}
+
+func twoDigits(value: view Int) ret String {
+  if value < 10 {
+    ret "0{value}"
+  }
+  ret "{value}"
+}
+
+# A slot as hours:minutes:seconds:frames, counting whole frames a second (as an editor's timeline
+# without drop frame does)
+func timecodeText(repair: view Mp4Repair, slot: view Int) ret String {
+  let perSecond: Int = max(
+    a: 1
+    b: (repair.rateNumerator + repair.rateDenominator - 1) / max(a: 1, b: repair.rateDenominator)
+  )
+  let seconds: Int = slot / perSecond
+  ret "{twoDigits(value: seconds / 3600)}:{twoDigits(value: seconds / 60 % 60)}:{twoDigits(
+    value: seconds % 60
+  )}:{twoDigits(value: slot % perSecond)}"
+}
+
+func rateText(numerator: view Int, denominator: view Int) ret String {
+  if denominator is 1 {
+    ret "{numerator}"
+  }
+  let hundredths: Int = numerator * 100 / denominator
+  ret "{hundredths / 100}.{hundredths % 100}"
+}
+
+func piecesText(count: view Int) ret String {
+  if count is 1 {
+    ret "1 piece"
+  }
+  ret "{count} pieces"
+}
+
+# What the repair recovered and what it did not, a sentence each
+func mp4RepairSummary(repair: view Mp4Repair) ret List(String) {
+  var lines: List(String) = {}
+  if repair.phase is RepairPhase.failed or repair.phase is RepairPhase.canceled {
+    lines.add(value: copy repair.error)
+    lines.add(value: "The original file was not changed, and no copy was left behind.")
+    ret lines
+  }
+  let count: Int = repair.frameStarts.length()
+  var keys: Int = 0
+  loop let key: Bool in repair.frameKeys {
+    if key {
+      keys = keys + 1
+    }
+  }
+  var rate: String = "{rateText(
+    numerator: repair.rateNumerator
+    denominator: repair.rateDenominator
+  )} fps, as the stream says"
+  if repair.rateFromCaller {
+    rate = "{rateText(numerator: repair.rateNumerator, denominator: repair.rateDenominator)} fps, the rate it was given (the stream does not say its own)"
+  } else if not repair.rateFromStream {
+    rate = "{rateText(numerator: repair.rateNumerator, denominator: repair.rateDenominator)} fps (the stream does not say its frame rate, so this is a guess: check it)"
+  }
+  lines.add(
+    value: "Recovered {count} video frames ({clockText(
+      milliseconds: slotMilliseconds(repair: repair, slots: repair.totalSlots)
+    )}) at {rate}, copied unchanged, {keys} of them keyframes."
+  )
+  if repair.framesMissing is 0 and repair.referencesMissing is 0 {
+    lines.add(value: "No frame is missing between the first and the last.")
+  }
+  if repair.framesMissing > 0 {
+    var places: String = ""
+    loop var i: Int = 0, i < min(a: 5, b: repair.missingSlots.length()), ++i {
+      if i > 0 {
+        places = "{places}, "
+      }
+      let slot: Int = repair.missingSlots.copyAtDefault(index: i)
+      places = "{places}{repair.missingCounts.copyAtDefault(index: i)} from frame {slot} ({timecodeText(
+        repair: repair
+        slot: slot
+      )})"
+    }
+    if repair.missingSlots.length() > 5 {
+      places = "{places} and more"
+    }
+    lines.add(
+      value: "{repair.framesMissing} frames are missing ({places}): the frame before each gap is held, so every frame after it keeps its time."
+    )
+  }
+  if repair.referencesMissing > 0 {
+    lines.add(
+      value: "{repair.referencesMissing} reference frames are missing, so pictures after them may show errors until the next keyframe."
+    )
+  }
+  if repair.brokenSlices > 0 {
+    lines.add(
+      value: "{repair.brokenSlices} pieces of frames had lost their start and were left out."
+    )
+  }
+  if repair.droppedBeforeKey > 0 {
+    lines.add(
+      value: "{repair.droppedBeforeKey} frames before the first keyframe cannot be shown and were left out."
+    )
+  }
+  if repair.lastFrameCut {
+    lines.add(value: "The file stops inside its last frame, which was left out.")
+  }
+  if repair.sequenceChanges > 0 {
+    lines.add(
+      value: "The video's settings change {repair.sequenceChanges} times in the file; each frame keeps its own."
+    )
+  }
+  if repair.otherBytes > 0 {
+    lines.add(
+      value: "No sound: {byteCountText(bytes: repair.otherBytes)} of other data between the pictures ({piecesText(
+        count: repair.otherSizes.length()
+      )}, most likely the sound) was not recovered."
+    )
+    var sizes: List(Int) = copy repair.otherSizes
+    var middle: Int = 0
+    if sizes.length() > 0 {
+      # the median piece, by counting (the list can be long, so no sort)
+      var lowest: Int = sizes.copyAtDefault(index: 0)
+      var highest: Int = lowest
+      loop let size: Int in sizes {
+        lowest = min(a: lowest, b: size)
+        highest = max(a: highest, b: size)
+      }
+      var guess: Int = lowest
+      var top: Int = highest
+      loop guess < top {
+        let mid: Int = (guess + top) / 2
+        var below: Int = 0
+        loop let size: Int in sizes {
+          if size <= mid {
+            below = below + 1
+          }
+        }
+        if below * 2 >= sizes.length() {
+          top = mid
+        } else {
+          guess = mid + 1
+        }
+      }
+      middle = guess
+    }
+    var large: Int = 0
+    loop let size: Int in sizes {
+      if sizes.length() >= 4 and size > middle * 4 and size > 1024 * 1024 {
+        large = large + 1
+      }
+    }
+    if large > 0 {
+      lines.add(
+        value: "{large} of those pieces are much larger than the rest and may be damaged video: frames there may be missing without a gap in their numbers."
+      )
+    }
+  }
+  ret lines
+}
