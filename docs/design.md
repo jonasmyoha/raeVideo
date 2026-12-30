@@ -262,6 +262,25 @@ own H.264 and HEVC decoders added (all video on Windows goes through it, §1), a
   of 16-bit samples (4:2:0 and 4:2:2), the layouts `LinearPicture` already takes.
 - **What ships.** `BUNDLE` lists the two `.dll` files beside the program and `legal/ffmpeg`.
 
+**Then, 2026-12-30: `packages/ffmpeg` 0.15.0 and `packages/video` 0.21.0, export on Windows.**
+H.264, HEVC and AAC through FFmpeg, written by the same `MediaWriter`.
+
+- **H.264 and HEVC are encoded by the graphics card**, tried in this order: NVIDIA's encoder in its
+  driver (`h264_nvenc`, `hevc_nvenc`; NVIDIA's headers are MIT, one pinned release), then the
+  card's encoder through Windows' Media Foundation (`h264_mf`, `hevc_mf`: AMD, Intel), then, for
+  H.264, Windows' own software encoder. Windows' software HEVC encoder refuses every frame, so it
+  is left out. x264 and x265 are GPL and never built.
+- These encoders give start codes and parameter sets: `NalUnits.rae` turns them into the lengths and
+  the `avcC` / `hvcC` box MP4 and MOV want.
+- **AAC is FFmpeg's own encoder** (`addFfmpegAac`, then `openAacEncoder` as on Apple). Its priming is
+  1024 frames, AudioToolbox's 2112: the track's edit takes either out.
+- No ProRes encoder and no 10-bit export there yet.
+
+**Playback, in the same release:** the frame pipeline asks only for the frames a movie will show
+(`playAhead`), a late frame is left out instead of decoded, and decoded frames waiting for the GPU
+are bounded: a minute of 4K ProRes in the media editor stays at about 1 GB instead of 5.5 GB.
+`createFrameOutput(shrink:)` shows an 8K file at half its size.
+
 **Then, 2026-11-15: `packages/ffmpeg` 0.4.0, FFmpeg in a shipped app.** A Rae
 program is a bare executable (Rae makes no `.app` yet), so the package gives
 what a macOS app needs to carry FFmpeg, and the check of it:

@@ -1,7 +1,8 @@
 # video/AacEncoder: a round trip of a test tone through AAC (docs/design.md
 # §6.4). 100,000 frames of stereo at 48 kHz (a 1 kHz sine on the left, 750 Hz
 # on the right, both at -12 dBFS; not a whole number of 1024-frame packets)
-# are encoded by AudioToolbox, written with video/MediaWriter into an MP4 (its
+# are encoded by AudioToolbox (on Windows by FFmpeg's encoder), written with video/MediaWriter into
+# an MP4 (its
 # esds from audioSpecificConfig, its edit from the priming and the frames fed),
 # and decoded back by Rae's audio package, which follows the edit:
 #
@@ -18,6 +19,7 @@ import Math
 open Sys
 open audio/Decoder
 open audio/Sound
+open ffmpeg/Ffmpeg
 open media/Mp4Writer
 open video/AacEncoder
 open video/MediaWriter
@@ -40,13 +42,17 @@ func toneAt(frame: view Int, channel: view Int) ret Float {
 func main() ret Int {
   let made: Bool = makeDir(path: "build")
   let madeWriter: Bool = makeDir(path: "build/writer")
+  var kind: String = "AudioToolbox"
+  if addFfmpegAac() {
+    kind = "FFmpeg"
+  }
   var aac: AacEncoder = openAacEncoder(sampleRate: sampleRate, channels: 2, bitRate: 192000)
   if aac.error.length() > 0 {
     log("FAIL: {aac.error}")
     ret 1
   }
   log(
-    "AudioToolbox's AAC-LC: {aac.priming} frames of priming; AudioSpecificConfig {aac.audioSpecificConfig().length()} bytes"
+    "{kind}'s AAC-LC: {aac.priming} frames of priming; AudioSpecificConfig {aac.audioSpecificConfig().length()} bytes"
   )
   var writer: MediaWriter = openMediaWriter(path: path, container: ContainerKind.mp4)
   let track: Int = writer.addAacTrack(

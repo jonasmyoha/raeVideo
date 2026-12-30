@@ -6,7 +6,7 @@ pack SimplePlayer {
   description: "One video file in a window: the picture fitted to the window, a play/pause button and a seek bar. packages/video plays it with Rae's audio engine as the clock; the window is Rae's lib/ui."
   category: "Video"
   rae: {
-    version: "0.4.374"
+    version: "0.4.382"
   }
   dependencies: {
     dep video: {
@@ -18,8 +18,8 @@ pack SimplePlayer {
     dep audio: {
       git: "https://github.com/jonasmyoha/rae.git"
       subdir: "packages/audio"
-      version: "0.33.1"
-      hash: "git-tree:b4eb8cd1b4ba19a4042f9d229163edd4af8293be"
+      version: "0.34.0"
+      hash: "git-tree:e456cabde33670008c56d827d69350966a61690c"
     }
   }
   targets: {

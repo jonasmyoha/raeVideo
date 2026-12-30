@@ -4,7 +4,8 @@
 # the repository root and compares its output with expected.txt. Each test
 # may have a config.env (KEY=value lines) for its environment. Exit 1 when
 # one fails. RAE_ROOT=<a Rae checkout> builds with that Rae instead of the
-# pinned one (./rae says so).
+# pinned one (./rae says so). On Windows a test's expectedWindows.txt is what
+# it prints there, when it has one (other encoders, no ProRes encoder).
 set -u
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$root" || exit 1
@@ -17,17 +18,21 @@ for dir in tests/*/ examples/*/; do
   name=$(basename "$dir")
   [ -f "$dir/Main.rae" ] && [ -f "$dir/expected.txt" ] || continue
   case "$name" in *"$filter"*) ;; *) continue ;; esac
+  expected="$dir/expected.txt"
+  case "$(uname -s)" in
+    MINGW* | MSYS*) [ -f "$dir/expectedWindows.txt" ] && expected="$dir/expectedWindows.txt" ;;
+  esac
   environment=""
   [ -f "$dir/config.env" ] && environment=$(grep -v '^#' "$dir/config.env" | tr '\n' ' ')
   output=$(env $environment RAE_FORMAT=check perl -e 'alarm shift; exec @ARGV' 600 \
     ./rae run "$dir/Main.rae" 2>&1 | grep -v '^@@' | grep -v '^note: RAE_ROOT is set' |
     grep -v '^\[present\]' | grep -v '^\[gpu\] shader-f16: ')
-  if [ "$output" = "$(cat "$dir/expected.txt")" ]; then
+  if [ "$output" = "$(cat "$expected")" ]; then
     echo "PASS: $name"
     passed=$((passed + 1))
   else
     echo "FAIL: $name"
-    printf '%s\n' "$output" | diff - "$dir/expected.txt" | head -20
+    printf '%s\n' "$output" | diff - "$expected" | head -20
     failed=$((failed + 1))
   fi
 done

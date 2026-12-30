@@ -1,11 +1,12 @@
 # video/VideoEncoder and video/MediaWriter: a round trip (docs/design.md §6.4,
 # §10 "Export round trip"). Frames of tests/media/counter709.mp4 are decoded,
-# put on the GPU as RGBA (video/YuvPicture), encoded through VideoToolbox from
-# that texture, and written; each file is then read back with this package's
+# put on the GPU as RGBA (video/YuvPicture), encoded through VideoToolbox (on
+# Windows through packages/ffmpeg) from that texture, and written; each file is then read back with
+# this package's
 # own reader and decoder:
 #
 # - every frame's burned-in counter, in order: none lost, none repeated (the
-#   VideoToolbox codecs, and packages/ffmpeg's DNxHR LB and HQ and FFV1);
+#   platform's codecs, and packages/ffmpeg's DNxHR LB and HQ and FFV1);
 # - a MOV's 16-bit PCM sound (a pattern made here, interleaved with the video
 #   by time) byte for byte;
 # - an MP4's AAC sound (the source's packets, copied) packet for packet, with
@@ -66,6 +67,26 @@ func pcmBlock(firstFrame: view Int, frames: view Int) ret List(UInt8) {
   ret bytes
 }
 
+# The layout the source's frames come in (the platform's decoder, or FFmpeg's)
+func sourceLayout(decoders: view List(VideoBackendChoice)) ret FrameLayout {
+  var stream: FrameStream = openFrameStream(path: sourcePath, table: decoders)
+  var frame: VideoFrame = stream.takeFrame(frameIndex: 0)
+  let layout: FrameLayout = frame.layout
+  releaseFrame(frame: frame)
+  stream.close()
+  ret layout
+}
+
+# ProRes is written by Apple's encoder only: elsewhere its cases are left out
+func encodes(encoders: view List(EncoderBackend), codec: view VideoCodec) ret Bool {
+  loop let backend: view EncoderBackend in encoders {
+    if backend.codec is codec {
+      ret true
+    }
+  }
+  ret false
+}
+
 type Case {
   name: String
   codec: VideoCodec
@@ -82,7 +103,7 @@ func writeCase(
   decoders: view List(VideoBackendChoice)
 ) ret Bool {
   let path: String = "build/writer/{test.name}"
-  var stream: FrameStream = openFrameStream(path: sourcePath, table: defaultVideoBackends())
+  var stream: FrameStream = openFrameStream(path: sourcePath, table: decoders)
   let settings: EncoderSettings = {
     codec: test.codec
     width: 320
@@ -91,6 +112,7 @@ func writeCase(
     bitRate: 2000000
     quality: 0
     keyframeInterval: 15
+    frameDuration: 1001
   }
   var encoder: VideoEncoder = openVideoEncoder(
     resources: resources
@@ -126,7 +148,7 @@ func writeCase(
     resources: resources
     width: 320
     height: 180
-    layout: FrameLayout.nv12
+    layout: sourceLayout(decoders: decoders)
   ) {
     var aacSample: Int = 0
     loop var frameIndex: Int = 0, frameIndex < test.frames, ++frameIndex {
@@ -217,9 +239,10 @@ func writeAlternating(
   resources: mod GpuResources
   test: view Case
   encoders: view List(EncoderBackend)
+  decoders: view List(VideoBackendChoice)
 ) ret Bool {
   let path: String = "build/writer/{test.name}"
-  var stream: FrameStream = openFrameStream(path: sourcePath, table: defaultVideoBackends())
+  var stream: FrameStream = openFrameStream(path: sourcePath, table: decoders)
   let settings: EncoderSettings = {
     codec: test.codec
     width: 320
@@ -228,6 +251,7 @@ func writeAlternating(
     bitRate: 2000000
     quality: 0
     keyframeInterval: 15
+    frameDuration: 1001
   }
   var encoder: VideoEncoder = openVideoEncoder(
     resources: resources
@@ -250,13 +274,13 @@ func writeAlternating(
     resources: resources
     width: 320
     height: 180
-    layout: FrameLayout.nv12
+    layout: sourceLayout(decoders: decoders)
   ) {
     if var odd: YuvPicture = createYuvPicture(
       resources: resources
       width: 320
       height: 180
-      layout: FrameLayout.nv12
+      layout: sourceLayout(decoders: decoders)
     ) {
       loop var frameIndex: Int = 0, frameIndex < test.frames, ++frameIndex {
         var frame: VideoFrame = stream.takeFrame(frameIndex: frameIndex)
@@ -479,7 +503,9 @@ func main() ret Int {
     }
     var ok: Bool = true
     loop let test: view Case in cases {
-      if writeCase(
+      if not encodes(encoders: encoders, codec: test.codec) {
+        log("{test.name}: no encoder here")
+      } else if writeCase(
         resources: resources
         test: test
         encoders: encoders
@@ -500,7 +526,12 @@ func main() ret Int {
         frames: 90
         sound: 0
       }
-      if writeAlternating(resources: small, test: alternating, encoders: encoders) {
+      if writeAlternating(
+        resources: small
+        test: alternating
+        encoders: encoders
+        decoders: decoders
+      ) {
         ok = checkCase(test: alternating, decoders: decoders) and ok
       } else {
         ok = false
