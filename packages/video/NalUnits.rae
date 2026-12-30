@@ -1,0 +1,195 @@
+# video/NalUnits — H.264 and HEVC as encoders give them and as files keep them.
+#
+# An encoder outside Apple's (packages/ffmpeg's) gives a byte stream: NAL units
+# one after another, each after a start code (0 0 1, often 0 0 0 1). MP4 and MOV
+# keep each unit after its length in 4 bytes instead, and the parameter sets
+# apart, in the sample entry: avcC for H.264, hvcC for HEVC (ISO/IEC 14496-15).
+#
+# Pure functions over bytes.
+
+# Where a unit starts (after its start code) and ends
+type NalUnit {
+  start: Int
+  end: Int
+}
+
+# The units of a byte stream, in order. Zeros before a start code belong to it.
+func nalUnits(stream: view List(UInt8)) ret List(NalUnit) {
+  var units: List(NalUnit) = {}
+  var start: Int = -1
+  var zeros: Int = 0
+  loop var i: Int = 0, i < stream.length(), ++i {
+    let byte: Int = stream.copyAtDefault(index: i) as Int
+    if byte is 1 and zeros >= 2 {
+      if start >= 0 and i - zeros > start {
+        units.add(value: { start: start, end: i - zeros })
+      }
+      start = i + 1
+    }
+    if byte is 0 {
+      zeros = zeros + 1
+    } else {
+      zeros = 0
+    }
+  }
+  if start >= 0 and stream.length() > start {
+    units.add(value: { start: start, end: stream.length() })
+  }
+  ret units
+}
+
+func addBigEndian(bytes: mod List(UInt8), value: view Int, size: view Int) {
+  loop var i: Int = size - 1, i >= 0, --i {
+    bytes.add(value: ((value shr (i * 8)) bitand 255) as UInt8)
+  }
+}
+
+func addUnit(bytes: mod List(UInt8), stream: view List(UInt8), unit: view NalUnit) {
+  loop var i: Int = unit.start, i < unit.end, ++i {
+    bytes.add(value: stream.copyAtDefault(index: i))
+  }
+}
+
+# The stream's units each after its length (4 bytes), as a sample of a file has them
+func lengthPrefixed(stream: view List(UInt8)) ret List(UInt8) {
+  var bytes: List(UInt8) = List.create(UInt8, cap: stream.length() + 16)
+  loop let unit: view NalUnit in nalUnits(stream: stream) {
+    addBigEndian(bytes: bytes, value: unit.end - unit.start, size: 4)
+    addUnit(bytes: bytes, stream: stream, unit: unit)
+  }
+  ret bytes
+}
+
+# The H.264 type of a unit (7 a sequence, 8 a picture parameter set), and HEVC's
+# (32 video, 33 sequence, 34 picture)
+func h264UnitType(stream: view List(UInt8), unit: view NalUnit) ret Int {
+  ret (stream.copyAtDefault(index: unit.start) as Int) bitand 31
+}
+
+func hevcUnitType(stream: view List(UInt8), unit: view NalUnit) ret Int {
+  ret ((stream.copyAtDefault(index: unit.start) as Int) shr 1) bitand 63
+}
+
+# The avcC of the parameter sets in `stream`; empty without a sequence and a picture set
+func h264Config(stream: view List(UInt8)) ret List(UInt8) {
+  var bytes: List(UInt8) = {}
+  let units: List(NalUnit) = nalUnits(stream: stream)
+  var sequences: List(NalUnit) = {}
+  var pictures: List(NalUnit) = {}
+  loop let unit: view NalUnit in units {
+    let kind: Int = h264UnitType(stream: stream, unit: unit)
+    if kind is 7 and unit.end - unit.start >= 4 {
+      sequences.add(value: unit)
+    } else if kind is 8 {
+      pictures.add(value: unit)
+    }
+  }
+  if sequences.length() is 0 or pictures.length() is 0 {
+    ret bytes
+  }
+  let first: NalUnit = sequences.copyAtDefault(index: 0)
+  # version 1; the profile, its constraints and the level, as the sequence set has them
+  bytes.add(value: 1)
+  loop var i: Int = 1, i <= 3, ++i {
+    bytes.add(value: stream.copyAtDefault(index: first.start + i))
+  }
+  # lengths of 4 bytes (3, after six ones); the count of sequence sets after three ones
+  bytes.add(value: 255)
+  bytes.add(value: (224 + sequences.length()) as UInt8)
+  loop let unit: view NalUnit in sequences {
+    addBigEndian(bytes: bytes, value: unit.end - unit.start, size: 2)
+    addUnit(bytes: bytes, stream: stream, unit: unit)
+  }
+  bytes.add(value: pictures.length() as UInt8)
+  loop let unit: view NalUnit in pictures {
+    addBigEndian(bytes: bytes, value: unit.end - unit.start, size: 2)
+    addUnit(bytes: bytes, stream: stream, unit: unit)
+  }
+  let profile: Int = stream.copyAtDefault(index: first.start + 1) as Int
+  if profile is 100 or profile is 110 or profile is 122 {
+    # High: 4:2:0 at 8 bits (all this package encodes), no extension sets
+    bytes.add(value: 253)
+    bytes.add(value: 248)
+    bytes.add(value: 248)
+    bytes.add(value: 0)
+  }
+  ret bytes
+}
+
+# A unit's bytes without the 3 that keeps 0 0 0..3 from looking like a start code
+func unescaped(stream: view List(UInt8), unit: view NalUnit) ret List(UInt8) {
+  var bytes: List(UInt8) = List.create(UInt8, cap: unit.end - unit.start)
+  var zeros: Int = 0
+  loop var i: Int = unit.start, i < unit.end, ++i {
+    let byte: Int = stream.copyAtDefault(index: i) as Int
+    if zeros >= 2 and byte is 3 {
+      zeros = 0
+    } else {
+      bytes.add(value: byte as UInt8)
+      if byte is 0 {
+        zeros = zeros + 1
+      } else {
+        zeros = 0
+      }
+    }
+  }
+  ret bytes
+}
+
+# The hvcC of the parameter sets in `stream`, for 4:2:0 at 8 bits (all this
+# package encodes this way); empty without all three kinds
+func hevcConfig(stream: view List(UInt8)) ret List(UInt8) {
+  var bytes: List(UInt8) = {}
+  let units: List(NalUnit) = nalUnits(stream: stream)
+  var sequence: List(UInt8) = {}
+  var kinds: List(Int) = {}
+  loop let unit: view NalUnit in units {
+    let kind: Int = hevcUnitType(stream: stream, unit: unit)
+    if kind >= 32 and kind <= 34 and not kinds.contains(value: kind) {
+      kinds.add(value: kind)
+    }
+    if kind is 33 and sequence.length() is 0 {
+      sequence = unescaped(stream: stream, unit: unit)
+    }
+  }
+  # the unit's 2-byte header, a byte of ids, then the 12 of profile, tier and level
+  if kinds.length() < 3 or sequence.length() < 15 {
+    ret bytes
+  }
+  bytes.add(value: 1)
+  loop var i: Int = 3, i < 15, ++i {
+    bytes.add(value: sequence.copyAtDefault(index: i))
+  }
+  # no minimum spatial segmentation, parallelism not said, 4:2:0, 8 bits, 8 bits, no average rate
+  bytes.add(value: 240)
+  bytes.add(value: 0)
+  bytes.add(value: 252)
+  bytes.add(value: 253)
+  bytes.add(value: 248)
+  bytes.add(value: 248)
+  bytes.add(value: 0)
+  bytes.add(value: 0)
+  # the layers and whether they nest, from the sequence set; lengths of 4 bytes
+  let ids: Int = sequence.copyAtDefault(index: 2) as Int
+  let layers: Int = ((ids shr 1) bitand 7) + 1
+  bytes.add(value: ((layers shl 3) bitor ((ids bitand 1) shl 2) bitor 3) as UInt8)
+  bytes.add(value: 3)
+  loop var kind: Int = 32, kind <= 34, ++kind {
+    var count: Int = 0
+    loop let unit: view NalUnit in units {
+      if hevcUnitType(stream: stream, unit: unit) is kind {
+        count = count + 1
+      }
+    }
+    # all of this kind are here (the first bit)
+    bytes.add(value: (128 + kind) as UInt8)
+    addBigEndian(bytes: bytes, value: count, size: 2)
+    loop let unit: view NalUnit in units {
+      if hevcUnitType(stream: stream, unit: unit) is kind {
+        addBigEndian(bytes: bytes, value: unit.end - unit.start, size: 2)
+        addUnit(bytes: bytes, stream: stream, unit: unit)
+      }
+    }
+  }
+  ret bytes
+}

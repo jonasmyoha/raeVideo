@@ -282,6 +282,7 @@ func rae_video_registered_encoder_open(
   timescale: Int
   bitRate: Int
   keyframeInterval: Int
+  frameDuration: Int
 ) unsafe extern("rae_video_registered_encoder_open") ret Int
 
 func rae_video_registered_encoder_input_layout(
@@ -336,6 +337,8 @@ func rae_video_registered_encoder_close(
   backend: Int
   encoder: Int
 ) unsafe extern("rae_video_registered_encoder_close")
+
+func rae_video_aac_register(calls: Ptr) unsafe extern("rae_video_aac_register") ret Int
 
 func rae_video_aac_open(
   sampleRate: Int

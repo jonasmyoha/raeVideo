@@ -12,10 +12,15 @@
 #
 # `generation` cancels: the pipeline raises it when what it wants changes (a
 # scrub to another place), and the worker skips the requests made before, and
-# stops a range it is in the middle of. `running` false ends the thread; it
+# stops a range it is in the middle of. A frame asked for to be shown at a time
+# (`play`) is left out once that time has passed, so a computer that cannot
+# decode every frame decodes the ones it can still show. `waitingBytes` counts
+# the decoded frames sent and not taken yet, of all the workers: over
+# `waitingLimit` a worker waits before it decodes more. `running` false ends the thread; it
 # closes the stream before it returns.
 open Atomic
 open Channel
+open video/FrameCache
 open video/FrameStream
 open video/VideoBackends
 open video/VideoDecoder
@@ -26,6 +31,8 @@ enum DecodeRequestKind {
   # frame `last`, and before it frame `first` (its keyframe) when first >= 0:
   # the frame that can be shown fast, then the exact one
   scrub
+  # frame `last`, unless `dueNs` has passed when the worker comes to it
+  play
 }
 
 type DecodeRequest {
@@ -33,6 +40,8 @@ type DecodeRequest {
   first: Int
   last: Int
   generation: Int
+  # `play`: when the frame is too late to be shown (nowNs)
+  dueNs: Int = 0
 }
 
 type DecodedFrame {
@@ -40,8 +49,24 @@ type DecodedFrame {
   sourceNumber: Int
   frameIndex: Int
   generation: Int
-  # handle 0 when the frame could not be decoded
+  # handle 0 when the frame could not be decoded, or was too late
   frame: VideoFrame
+  # what the frame takes in memory
+  bytes: Int = 0
+}
+
+# What a decoded frame takes in memory: its samples, two bytes each when they
+# are deeper than 8 bits
+func decodedBytes(frame: view VideoFrame) ret Int {
+  if frame.handle is 0 {
+    ret 0
+  }
+  ret frameBytes(
+    width: frame.width
+    height: frame.height
+    layout: frame.layout
+    bitDepth: frame.bitDepth
+  )
 }
 
 func sendFrame(
@@ -50,16 +75,33 @@ func sendFrame(
   sourceNumber: view Int
   frameIndex: view Int
   generation: view Int
+  waitingBytes: view Atomic(Int)
 ) {
   let frame: VideoFrame = stream.takeFrame(frameIndex: frameIndex)
-  results.channelSend(
-    value: DecodedFrame {
-      sourceNumber: sourceNumber
-      frameIndex: frameIndex
-      generation: generation
-      frame: frame
-    }
-  )
+  let bytes: Int = decodedBytes(frame: frame)
+  let unusedBefore: Int = waitingBytes.fetchAdd(amount: bytes)
+  results.channelSend(value: DecodedFrame {
+    sourceNumber: sourceNumber
+    frameIndex: frameIndex
+    generation: generation
+    frame: frame
+    bytes: bytes
+  })
+}
+
+# Waits while the frames decoded and not taken yet are over the limit; false
+# when what was asked was canceled meanwhile
+func waitForRoom(
+  waitingBytes: view Atomic(Int)
+  waitingLimit: view Int
+  running: view Atomic(Bool)
+  generation: view Atomic(Int)
+  asked: view Int
+) ret Bool {
+  loop waitingBytes.load() > waitingLimit and running.load() and generation.load() is asked {
+    sleep(ms: 1)
+  }
+  ret running.load() and generation.load() is asked
 }
 
 # The thread's body (`spawn thread decodeWorker(...)`): the number of frames it
@@ -73,6 +115,8 @@ func decodeWorker(
   results: own Channel(DecodedFrame)
   running: own Atomic(Bool)
   generation: own Atomic(Int)
+  waitingBytes: own Atomic(Int)
+  waitingLimit: own Int
 ) ret Int {
   var stream: FrameStream = openFrameStream(path: path, table: table, depth: depth)
   var sent: Int = 0
@@ -91,6 +135,7 @@ func decodeWorker(
               sourceNumber: sourceNumber
               frameIndex: request.first
               generation: request.generation
+              waitingBytes: waitingBytes
             )
             sent = sent + 1
           }
@@ -101,18 +146,55 @@ func decodeWorker(
               sourceNumber: sourceNumber
               frameIndex: request.last
               generation: request.generation
+              waitingBytes: waitingBytes
             )
             sent = sent + 1
           }
+        } else if request.kind is DecodeRequestKind.play {
+          if waitForRoom(
+            waitingBytes: waitingBytes
+            waitingLimit: waitingLimit
+            running: running
+            generation: generation
+            asked: request.generation
+          ) {
+            if nowNs() > request.dueNs {
+              results.channelSend(
+                value: DecodedFrame {
+                  sourceNumber: sourceNumber
+                  frameIndex: request.last
+                  generation: request.generation
+                  frame: noVideoFrame()
+                }
+              )
+            } else {
+              sendFrame(
+                results: results
+                stream: stream
+                sourceNumber: sourceNumber
+                frameIndex: request.last
+                generation: request.generation
+                waitingBytes: waitingBytes
+              )
+              sent = sent + 1
+            }
+          }
         } else {
           var frameIndex: Int = request.first
-          loop frameIndex <= request.last and generation.load() is request.generation and running.load() {
+          loop frameIndex <= request.last and waitForRoom(
+            waitingBytes: waitingBytes
+            waitingLimit: waitingLimit
+            running: running
+            generation: generation
+            asked: request.generation
+          ) {
             sendFrame(
               results: results
               stream: stream
               sourceNumber: sourceNumber
               frameIndex: frameIndex
               generation: request.generation
+              waitingBytes: waitingBytes
             )
             sent = sent + 1
             frameIndex = frameIndex + 1

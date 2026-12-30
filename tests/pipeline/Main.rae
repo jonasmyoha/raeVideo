@@ -21,6 +21,9 @@
 #    frame 0 kept in 16-bit planes and shown into a deep (rgba16float) output:
 #    1024 distinct values along the ramp, rising; added at 8 bits and shown into
 #    the same output, at most 256 (the banding the deep path avoids).
+# 6. Playing a movie that shows one frame in ten (playAhead): those frames come, no other
+#    is decoded. Decoded frames nobody takes stop the worker at a quarter of the budget, and
+#    a frame whose time passed meanwhile is left out, then comes when asked again.
 import Math
 open gpu/GpuIds
 open gpu/GpuLifetime
@@ -389,6 +392,59 @@ func deepRamp(resources: mod GpuResources) ret Bool {
   ret false
 }
 
+func aheadOfTime(resources: mod GpuResources) ret Bool {
+  let budget: Int = 16 * smallFrameBytes
+  var pipeline: FramePipeline = createFramePipeline(budgetBytes: budget)
+  let source: Int = pipeline.addSource(
+    path: "tests/media/counterProres.mov"
+    table: defaultVideoBackends()
+  )
+  let tenths: List(Int) = List(Int) { 0, 10, 20 }
+  var came: Bool = true
+  loop var tries: Int = 0, tries < 400 and not pipeline.isCached(
+    sourceNumber: source
+    frameIndex: 20
+  ), ++tries {
+    pipeline.playAhead(sourceNumber: source, frames: tenths)
+    let unusedArrived: Bool = pipeline.uploadDecoded(resources: resources, maxUploads: 8)
+    sleep(ms: 5)
+  }
+  loop let frameIndex: Int in tenths {
+    came = came and pipeline.isCached(sourceNumber: source, frameIndex: frameIndex)
+  }
+  let only: Bool = came and pipeline.cache.uploaded is 3 and pipeline.newestCached(
+    sourceNumber: source
+    frameIndex: 19
+    after: 5
+  ) is 10
+  # nobody takes these
+  pipeline.prefetch(sourceNumber: source, first: 21, last: 28)
+  pipeline.playAhead(sourceNumber: source, frames: List(Int) { 29 })
+  sleep(ms: 700)
+  let waiting: Int = pipeline.waitingBytes.load()
+  let stopped: Bool = waiting > budget / 4 and waiting <= budget / 4 + 2 * smallFrameBytes
+  loop var tries: Int = 0, tries < 100, ++tries {
+    let unusedArrived: Bool = pipeline.uploadDecoded(resources: resources, maxUploads: 8)
+    sleep(ms: 5)
+  }
+  let late: Bool = pipeline.isCached(sourceNumber: source, frameIndex: 28) and not pipeline.isCached(
+    sourceNumber: source
+    frameIndex: 29
+  )
+  let again: Bool = waitCached(
+    pipeline: pipeline
+    resources: resources
+    sourceNumber: source
+    frameIndex: 29
+  )
+  let empty: Bool = pipeline.waitingBytes.load() is 0
+  log(
+    "one frame in ten asked for while playing: they came and no other ({only}); decoded frames nobody takes stop the worker ({stopped}); a frame that is late is left out ({late}), and comes when asked again ({again and empty})"
+  )
+  pipeline.close(resources: resources)
+  ret only and stopped and late and again and empty
+}
+
 func main() ret Int {
   var ready: Int = 0
   unsafe {
@@ -407,6 +463,7 @@ func main() ret Int {
       ok = stepBack(resources: resources, output: output) and ok
       ok = budgetHolds(resources: resources, output: output) and ok
       ok = cutOnTime(resources: resources, output: output) and ok
+      ok = aheadOfTime(resources: resources) and ok
       ok = deepRamp(resources: resources) and ok
       if not ok {
         log("FAIL")

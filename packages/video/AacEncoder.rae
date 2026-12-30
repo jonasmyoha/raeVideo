@@ -1,5 +1,6 @@
 # video/AacEncoder — PCM in, AAC out (docs/design.md §6.4): AAC-LC through
-# AudioToolbox's AudioConverter, for the sound of an export
+# AudioToolbox's AudioConverter, or where there is none (Windows) through an
+# encoder another package registers (packages/ffmpeg's addFfmpegAac), for the sound of an export
 # (video/MediaWriter's AAC tracks).
 #
 #     var aac: AacEncoder = openAacEncoder(sampleRate: 48000, channels: 2, bitRate: 192000)
@@ -15,8 +16,9 @@
 # audio package (which decodes AAC through the same AudioConverter): an encoder
 # there needs a Rae release, and the editor's export takes it from packages/video
 # either way. Each packet is 1024 frames, decoded at packetIndex x 1024 in the
-# track's units (its sample rate). AudioToolbox puts `priming` frames (2112)
-# before the sound: the track's edit starts there, and lasts `framesFed`, so a
+# track's units (its sample rate). The encoder puts `priming` frames (2112
+# for AudioToolbox, 1024 for FFmpeg) before the sound: the track's edit starts there, and lasts
+# `framesFed`, so a
 # reader's sound starts at the first frame fed and ends at the last.
 import Math
 open video/VideoGlue
@@ -40,6 +42,14 @@ type AacEncoder {
   error: String
 }
 
+# Hands another package's AAC calls (a RaeVideoAacCalls, native/rae_video.h) to
+# this package's C: true when it takes them (never on Apple, which has its own)
+func registerAacEncoder(calls: view Ptr) ret Bool {
+  unsafe {
+    ret rae_video_aac_register(calls: calls) is 1
+  }
+}
+
 func openAacEncoder(sampleRate: view Int, channels: view Int, bitRate: view Int) ret AacEncoder {
   var encoder: AacEncoder = {
     handle: 0
@@ -61,9 +71,9 @@ func openAacEncoder(sampleRate: view Int, channels: view Int, bitRate: view Int)
     }
   }
   if encoder.handle is 0 {
-    encoder.error = "AudioToolbox has no AAC encoder for {channels} channels at {sampleRate} Hz"
+    encoder.error = "no AAC encoder here for {channels} channels at {sampleRate} Hz"
   } else if encoder.priming < 0 {
-    encoder.error = "AudioToolbox did not say its AAC priming"
+    encoder.error = "the AAC encoder did not say its priming"
   }
   ret encoder
 }
@@ -154,7 +164,7 @@ func takePackets(this: mod AacEncoder, flush: view Bool) ret List(AacPacket) {
       )
     }
     if size < 0 {
-      this.error = "AudioToolbox failed ({size})"
+      this.error = "the AAC encoder failed ({size})"
       ret packets
     }
     if size is 0 {

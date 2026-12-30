@@ -112,11 +112,12 @@ void rae_video_vte_close(int64_t encoder);
  * the plane), laid out as `input_layout` says (2 4:2:0, 3 4:2:2, the frame
  * layout codes of rae_video.h). Packets and the codec configuration come out
  * as from rae_video_vte_*. */
-#define RAE_VIDEO_ENCODER_CALLS_VERSION 1
+#define RAE_VIDEO_ENCODER_CALLS_VERSION 2
 typedef struct RaeVideoEncoderCalls {
   int64_t version;
   int64_t (*open)(uint8_t* encoder_z, uint8_t* profile_z, int64_t width, int64_t height,
-                  int64_t timescale, int64_t bit_rate, int64_t keyframe_interval);
+                  int64_t timescale, int64_t bit_rate, int64_t keyframe_interval,
+                  int64_t frame_duration);
   int64_t (*input_layout)(int64_t encoder);
   int64_t (*encode)(int64_t encoder, uint8_t* planes, int64_t time);
   int64_t (*finish)(int64_t encoder);
@@ -131,7 +132,8 @@ typedef struct RaeVideoEncoderCalls {
 int64_t rae_video_encoder_register(void* calls);
 int64_t rae_video_registered_encoder_open(int64_t backend, uint8_t* encoder_z, uint8_t* profile_z,
                                           int64_t width, int64_t height, int64_t timescale,
-                                          int64_t bit_rate, int64_t keyframe_interval);
+                                          int64_t bit_rate, int64_t keyframe_interval,
+                                          int64_t frame_duration);
 int64_t rae_video_registered_encoder_input_layout(int64_t backend, int64_t encoder);
 int64_t rae_video_registered_encoder_encode(int64_t backend, int64_t encoder, uint8_t* planes,
                                             int64_t time);
@@ -159,6 +161,18 @@ int64_t rae_video_aac_feed(int64_t encoder, float* samples, int64_t frames);
  * or a negative error */
 int64_t rae_video_aac_pull(int64_t encoder, uint8_t* into, int64_t capacity, int64_t flush);
 void rae_video_aac_close(int64_t encoder);
+/* Another package's AAC encoder (packages/ffmpeg), used where there is no AudioToolbox: its
+ * calls, which do what the functions above do. 1 when taken, 0 when they do not fit. */
+#define RAE_VIDEO_AAC_CALLS_VERSION 1
+typedef struct RaeVideoAacCalls {
+  int64_t version;
+  int64_t (*open)(int64_t sample_rate, int64_t channels, int64_t bit_rate);
+  int64_t (*priming)(int64_t encoder);
+  int64_t (*feed)(int64_t encoder, float* samples, int64_t frames);
+  int64_t (*pull)(int64_t encoder, uint8_t* into, int64_t capacity, int64_t flush);
+  void (*close)(int64_t encoder);
+} RaeVideoAacCalls;
+int64_t rae_video_aac_register(void* calls);
 
 /* ---- files for writing ------------------------------------------------------ */
 /* Creates (or empties) a file for writing: its descriptor, or a negative errno */

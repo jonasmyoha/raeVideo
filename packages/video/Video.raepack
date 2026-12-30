@@ -2,17 +2,17 @@ pack Video {
   format: "raepack"
   version: 1
   meta: {
-    version: "0.20.0"
+    version: "0.21.0"
   }
   rae: {
-    version: "0.4.341"
+    version: "0.4.382"
   }
   dependencies: {
     dep audio: {
       git: "https://github.com/jonasmyoha/rae.git"
       subdir: "packages/audio"
-      version: "0.33.1"
-      hash: "git-tree:b4eb8cd1b4ba19a4042f9d229163edd4af8293be"
+      version: "0.34.0"
+      hash: "git-tree:e456cabde33670008c56d827d69350966a61690c"
     }
   }
   native: {

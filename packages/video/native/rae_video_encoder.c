@@ -673,21 +673,37 @@ void rae_video_aac_close(int64_t handle) {
   free(encoder);
 }
 
-#else
-int64_t rae_video_aac_open(int64_t sample_rate, int64_t channels, int64_t bit_rate) {
-  (void)sample_rate; (void)channels; (void)bit_rate;
+int64_t rae_video_aac_register(void* calls) {
+  (void)calls;
   return 0;
 }
-int64_t rae_video_aac_priming(int64_t encoder) { (void)encoder; return -1; }
+
+#else
+/* No AudioToolbox: the encoder another package registered. Written once at start-up on the
+ * main thread, then only read. */
+static const RaeVideoAacCalls* g_rae_aac_calls;
+
+int64_t rae_video_aac_register(void* pointer) {
+  const RaeVideoAacCalls* calls = (const RaeVideoAacCalls*)pointer;
+  if (!calls || calls->version != RAE_VIDEO_AAC_CALLS_VERSION) return 0;
+  g_rae_aac_calls = calls;
+  return 1;
+}
+int64_t rae_video_aac_open(int64_t sample_rate, int64_t channels, int64_t bit_rate) {
+  return g_rae_aac_calls ? g_rae_aac_calls->open(sample_rate, channels, bit_rate) : 0;
+}
+int64_t rae_video_aac_priming(int64_t encoder) {
+  return g_rae_aac_calls && encoder ? g_rae_aac_calls->priming(encoder) : -1;
+}
 int64_t rae_video_aac_feed(int64_t encoder, float* samples, int64_t frames) {
-  (void)encoder; (void)samples; (void)frames;
-  return -1;
+  return g_rae_aac_calls && encoder ? g_rae_aac_calls->feed(encoder, samples, frames) : -1;
 }
 int64_t rae_video_aac_pull(int64_t encoder, uint8_t* into, int64_t capacity, int64_t flush) {
-  (void)encoder; (void)into; (void)capacity; (void)flush;
-  return -1;
+  return g_rae_aac_calls && encoder ? g_rae_aac_calls->pull(encoder, into, capacity, flush) : -1;
 }
-void rae_video_aac_close(int64_t encoder) { (void)encoder; }
+void rae_video_aac_close(int64_t encoder) {
+  if (g_rae_aac_calls && encoder) g_rae_aac_calls->close(encoder);
+}
 #endif
 
 /* ---- registered encoders ----------------------------------------------------
@@ -715,10 +731,11 @@ static const RaeVideoEncoderCalls* rae_encoder_backend(int64_t backend) {
 
 int64_t rae_video_registered_encoder_open(int64_t backend, uint8_t* encoder_z, uint8_t* profile_z,
                                           int64_t width, int64_t height, int64_t timescale,
-                                          int64_t bit_rate, int64_t keyframe_interval) {
+                                          int64_t bit_rate, int64_t keyframe_interval,
+                                          int64_t frame_duration) {
   const RaeVideoEncoderCalls* calls = rae_encoder_backend(backend);
   return calls ? calls->open(encoder_z, profile_z, width, height, timescale, bit_rate,
-                             keyframe_interval)
+                             keyframe_interval, frame_duration)
                : 0;
 }
 

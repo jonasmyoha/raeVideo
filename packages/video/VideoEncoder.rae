@@ -1,7 +1,7 @@
 # video/VideoEncoder — frames in, encoded packets out (docs/design.md §5 V2,
 # §6.4): H.264, HEVC and ProRes (422 Proxy, LT, 422, HQ, 4444) through
 # VideoToolbox, and what a registered encoder adds (packages/ffmpeg: DNxHR LB
-# and HQ, FFV1), fed from a picture on the GPU. Which backend encodes which
+# and HQ, FFV1, and on Windows H.264 and HEVC), fed from a picture on the GPU. Which backend encodes which
 # codec is a Rae table (EncoderBackend), as for decoding (video/VideoBackends).
 #
 #     var encoder: VideoEncoder = openVideoEncoder(resources:, settings:, table:
@@ -45,6 +45,7 @@ open gpu/GpuResources
 open video/VideoBackends
 open video/VideoDecoder
 open video/VideoGlue
+open video/NalUnits
 open video/YuvPicture
 open webgpu/ReadRequest
 open webgpu/WebgpuEnums
@@ -77,6 +78,9 @@ type EncoderSettings {
   # 10 bits a sample (HEVC Main 10, the ProRes 422 family; VideoToolbox): the frame given is
   # display R'G'B' in a deep texture (rgba16float)
   tenBit: Bool = false
+  # a frame's length in 1 / timescale (1001): a registered encoder shares its bits out by it
+  # (0: not known, one unit)
+  frameDuration: Int = 0
 }
 
 type EncodedPacket {
@@ -201,6 +205,7 @@ func registerEncoder(calls: view Ptr) ret Int {
 }
 
 # Puts a registered encoder in the table for `codec`, ahead of any other
+# (openVideoEncoder takes the first that opens)
 func addEncoderBackend(
   this: mod List(EncoderBackend)
   codec: view VideoCodec
@@ -287,6 +292,7 @@ func openBackend(this: mod VideoEncoder, table: view List(EncoderBackend)) ret B
             timescale: settings.timescale
             bitRate: settings.bitRate
             keyframeInterval: settings.keyframeInterval
+            frameDuration: settings.frameDuration
           )
         }
       }
@@ -631,6 +637,9 @@ func takePackets(this: mod VideoEncoder) ret List(EncodedPacket) {
     var bytes: List(UInt8) = List.create(UInt8, cap: max(a: 1, b: size))
     bytes.addDefaults(count: size)
     if this.takePacketBytes(bytes: bytes, size: size) is size {
+      if this.startCodes() {
+        bytes = lengthPrefixed(stream: bytes)
+      }
       packets.add(
         value: EncodedPacket {
           bytes: own bytes
@@ -697,7 +706,20 @@ func codecConfig(this: view VideoEncoder) ret List(UInt8) {
       }
     }
   }
+  if this.startCodes() {
+    if this.settings.codec is VideoCodec.hevc {
+      ret hevcConfig(stream: bytes)
+    }
+    ret h264Config(stream: bytes)
+  }
   ret bytes
+}
+
+# Whether the encoder's packets and configuration come with start codes between their NAL
+# units (a registered H.264 or HEVC encoder's do): MP4 and MOV want lengths (video/NalUnits)
+func startCodes(this: view VideoEncoder) ret Bool {
+  let codec: VideoCodec = this.settings.codec
+  ret this.kind is VideoBackend.registered and (codec is VideoCodec.h264 or codec is VideoCodec.hevc)
 }
 
 func close(this: mod VideoEncoder, resources: mod GpuResources) {

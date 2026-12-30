@@ -9,7 +9,8 @@
 #     var output: FrameOutput = ...createFrameOutput(resources:, width:, height:)...
 #     # each refresh, on the main thread:
 #     pipeline.uploadDecoded(resources: resources, maxUploads: 4)        # what the workers decoded
-#     pipeline.prefetch(sourceNumber: clip, first: frame, last: frame + 12)
+#     pipeline.playAhead(sourceNumber: clip, frames: shown)              # playing: the frames
+#     shown next
 #     pipeline.prefetch(sourceNumber: next, first: 0, last: 3)     # the next cut, ahead
 #     if pipeline.recordShow(resources:, recording:, output:, sourceNumber: clip, frameIndex:
 #     frame) {
@@ -57,6 +58,9 @@ type PipelineSource {
   # per frame: asked for and not arrived yet
   asked: List(Bool)
   closed: Bool
+  # what one of its frames takes on the GPU: the last one that came, before
+  # that the most it can be (4:2:2 at 10 bits)
+  frameBytes: Int = 0
 }
 
 # An RGBA texture a cached frame is shown in, and the conversion passes for it:
@@ -65,6 +69,8 @@ type PipelineSource {
 type FrameOutput {
   width: Int
   height: Int
+  # of a frame `shrink` times as wide and high: one of its pixels in so many
+  shrink: Int = 1
   deep: Bool = false
   # frames deeper than 8 bits, two planes (video/LinearPicture's linearTwoPlanes16)
   deepPipeline: PipelineId = noPipelineId()
@@ -81,6 +87,10 @@ type FrameOutput {
 type FramePipeline {
   sources: List(PipelineSource)
   results: Channel(DecodedFrame)
+  # the bytes of the decoded frames in `results`, and the most before the
+  # workers wait
+  waitingBytes: Atomic(Int)
+  waitingLimit: Int
   cache: FrameCache
   # the frame shown last (it is never given up for another)
   shownSource: Int
@@ -94,6 +104,8 @@ func createFramePipeline(budgetBytes: view Int) ret FramePipeline {
   ret FramePipeline {
     sources: {}
     results: createChannel(DecodedFrame)
+    waitingBytes: createAtomic(Int, value: 0)
+    waitingLimit: budgetBytes / 4
     cache: createFrameCache(budgetBytes: budgetBytes)
     shownSource: 0
     shownFrame: -1
@@ -135,7 +147,10 @@ func addSource(
     results: this.results
     running: running
     generation: generation
+    waitingBytes: this.waitingBytes
+    waitingLimit: this.waitingLimit
   )
+  let largestFrame: Int = index.frameWidth() * index.frameHeight() * 4
   this.sources.add(value: own PipelineSource {
     number: number
     path: copy path
@@ -146,6 +161,7 @@ func addSource(
     worker: own worker
     asked: own asked
     closed: false
+    frameBytes: largestFrame
   })
   if not ok {
     ret 0
@@ -213,6 +229,55 @@ func prefetch(
       }
     }
   }
+}
+
+# While playing: the frames that will be shown next, in the order they are
+# shown, `frames` first the one due now (not every frame of the file when the
+# movie shows fewer: a 120 fps file in a 24 fps movie shows one in five). Each
+# is left out if the worker comes to it after its time; ask again each refresh.
+# As many are asked for as fit in half the cache's budget.
+func playAhead(this: mod FramePipeline, sourceNumber: view Int, frames: view List(Int)) {
+  if let source: mod PipelineSource = this.sources.modAt(index: sourceNumber - 1) {
+    if source.closed or frames.length() is 0 {
+      ret
+    }
+    let fits: Int = max(a: 2, b: this.cache.budgetBytes / 2 / max(a: 1, b: source.frameBytes))
+    let now: Int = nowNs()
+    let first: Int = source.frameStartNs(frameIndex: frames.copyAtDefault(index: 0))
+    loop var i: Int = 0, i < min(a: frames.length(), b: fits), ++i {
+      let frameIndex: Int = frames.copyAtDefault(index: i)
+      let inFile: Bool = frameIndex >= 0 and frameIndex < source.index.frameCount()
+      if inFile and not source.asked.copyAtDefault(index: frameIndex) and not this.cache.contains(
+        sourceNumber: sourceNumber
+        frameIndex: frameIndex
+      ) {
+        # it is late once the next one is due (at least a 24th of a second,
+        # for the last of the list)
+        var end: Int = source.frameStartNs(frameIndex: frameIndex) + 41666667
+        if i + 1 < frames.length() {
+          end = source.frameStartNs(frameIndex: frames.copyAtDefault(index: i + 1))
+        }
+        source.requests.channelSend(value: DecodeRequest {
+          kind: DecodeRequestKind.play
+          first: frameIndex
+          last: frameIndex
+          generation: source.generation.load()
+          dueNs: now + end - first
+        })
+        source.asked.set(index: frameIndex, value: true)
+      }
+    }
+  }
+}
+
+# When a frame of the file starts, in nanoseconds
+func frameStartNs(this: view PipelineSource, frameIndex: view Int) ret Int {
+  let time: MediaTime = this.index.frameTime(frameIndex: frameIndex)
+  let seconds: Float64 = (time.value as Float64) * (time.timebase.numerator as Float64) / (max(
+    a: 1
+    b: time.timebase.denominator
+  ) as Float64)
+  ret (seconds * 1000000000.0) as Int
 }
 
 func want(this: mod FramePipeline, sourceNumber: view Int, frameIndex: view Int) {
@@ -299,6 +364,23 @@ func nearestCached(this: view FramePipeline, sourceNumber: view Int, frameIndex:
   ret found
 }
 
+# The cached frame of the source shown last at or before `frameIndex` and after
+# frame `after`, -1 when none: what to show when the due one is late
+func newestCached(
+  this: view FramePipeline
+  sourceNumber: view Int
+  frameIndex: view Int
+  after: view Int
+) ret Int {
+  var found: Int = -1
+  loop let entry: view CachedFrame in this.cache.frames {
+    if entry.sourceNumber is sourceNumber and entry.frameIndex <= frameIndex and entry.frameIndex > after {
+      found = max(a: found, b: entry.frameIndex)
+    }
+  }
+  ret found
+}
+
 # Once per refresh, on the main thread: up to `maxUploads` decoded frames put
 # on the GPU (the rest wait for the next refresh), each released. True when
 # any arrived.
@@ -310,10 +392,16 @@ func uploadDecoded(
   var arrived: Int = 0
   loop arrived < maxUploads and this.results.pending() > 0 {
     var decoded: DecodedFrame = this.results.receive()
-    arrived = arrived + 1
+    let unusedBefore: Int = this.waitingBytes.fetchAdd(amount: -decoded.bytes)
+    if decoded.frame.handle is not 0 {
+      arrived = arrived + 1
+    }
     if let source: mod PipelineSource = this.sources.modAt(index: decoded.sourceNumber - 1) {
       if decoded.frameIndex >= 0 and decoded.frameIndex < source.asked.length() {
         source.asked.set(index: decoded.frameIndex, value: false)
+      }
+      if decoded.bytes > 0 {
+        source.frameBytes = decoded.bytes
       }
       if not source.closed {
         let stored: Bool = this.cache.storeFrame(
@@ -332,13 +420,17 @@ func uploadDecoded(
 }
 
 # The RGBA texture cached frames of width x height are shown in, with its
-# conversion passes; none when the GPU refuses. `deep`: rgba16float.
+# conversion passes; none when the GPU refuses. `deep`: rgba16float. `shrink`:
+# the texture that many times smaller each way (an 8K file in a viewer).
 func createFrameOutput(
   resources: mod GpuResources
   width: view Int
   height: view Int
   deep: view Bool = false
+  shrink: view Int = 1
 ) ret opt FrameOutput {
+  let pictureWidth: Int = max(a: 1, b: width / max(a: 1, b: shrink))
+  let pictureHeight: Int = max(a: 1, b: height / max(a: 1, b: shrink))
   let nv12: Shader = shader(files: ["lib/gpu/computeBounds.wgsl", "yuvToRgb.wgsl"])
   let planar: Shader = shader(files: ["lib/gpu/computeBounds.wgsl", "yuvPlanarToRgb.wgsl"])
   let twoPlanes16: Shader = shader(
@@ -364,21 +456,21 @@ func createFrameOutput(
     )
     deepText = twoPlanes16.text
   }
+  let workgroups: Int = workgroupCountFor(
+    elementCount: pictureWidth * pictureHeight
+    workgroupSize: conversionWorkgroupSize
+  )
+  if workgroups < 1 {
+    ret none
+  }
   if let picture: TextureId = createTexture(
     resources: resources
-    width: width
-    height: height
+    width: pictureWidth
+    height: pictureHeight
     format: format
     usage: WGPUTextureUsage_StorageBinding + WGPUTextureUsage_TextureBinding + WGPUTextureUsage_CopySrc
   ) {
     if let pictureView: TextureViewId = createTextureView(resources: resources, texture: picture) {
-      let workgroups: Int = workgroupCountFor(
-        elementCount: width * height
-        workgroupSize: conversionWorkgroupSize
-      )
-      if workgroups < 1 or workgroups > maxWorkgroupsPerDimension {
-        ret none
-      }
       if let bounds: ComputeBounds = createComputeBounds(
         resources: resources
         workgroupSize: conversionWorkgroupSize
@@ -387,7 +479,7 @@ func createFrameOutput(
           resources: resources
           id: bounds.buffer
           offset: 0
-          bytes: boundsBytes(elementCount: width * height, workgroups: workgroups)
+          bytes: boundsBytes(elementCount: pictureWidth * pictureHeight, workgroups: workgroups)
         )
         if not written {
           ret none
@@ -414,8 +506,9 @@ func createFrameOutput(
               deepPipeline = made
             }
             ret FrameOutput {
-              width: width
-              height: height
+              width: pictureWidth
+              height: pictureHeight
+              shrink: max(a: 1, b: shrink)
               deep: deep
               deepPipeline: deepPipeline
               picture: picture
@@ -500,7 +593,7 @@ func recordShow(
   var bitDepth: Int = 8
   var bindGroup: BindGroupId = noBindGroupId()
   if let entry: mod CachedFrame = this.cache.frames.modAt(index: index) {
-    if entry.width is not output.width or entry.height is not output.height {
+    if entry.width / output.shrink is not output.width or entry.height / output.shrink is not output.height {
       ret false
     }
     layout = entry.layout
@@ -543,8 +636,8 @@ func recordShow(
       resources: resources
       pipeline: outputPipeline(output: output, layout: layout, bitDepth: bitDepth)
       bindGroup: bindGroup
-      workgroupsX: output.workgroups
-      workgroupsY: 1
+      workgroupsX: workgroupsPerRowFor(workgroups: output.workgroups)
+      workgroupsY: workgroupRowsFor(workgroups: output.workgroups)
       workgroupsZ: 1
       timestampWrites: timestampWrites
     )
@@ -583,6 +676,7 @@ func close(this: mod FramePipeline, resources: mod GpuResources) {
     }
   }
   this.results.freeChannel()
+  this.waitingBytes.freeAtomic()
   releaseFrameCache(this: this.cache, resources: resources)
 }
 

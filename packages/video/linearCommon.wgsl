@@ -115,8 +115,12 @@ fn main(@builtin(global_invocation_id) globalId: vec3<u32>) {
     return;
   }
   let index = computeElementIndex(globalId);
-  let x = index % yuv.width;
-  let y = index / yuv.width;
+  // a picture smaller than the frame (FramePipeline's FrameOutput `shrink`) takes one sample in so many
+  let pictureWidth = textureDimensions(picture).x;
+  let step = max(1u, yuv.width / pictureWidth);
+  let at = vec2<i32>(i32(index % pictureWidth), i32(index / pictureWidth));
+  let x = u32(at.x) * step;
+  let y = u32(at.y) * step;
   let luma = (lumaCode(vec2<i32>(i32(x), i32(y))) - yuv.lumaOffset) / yuv.lumaRange;
   let chroma = (chromaAt(x, y) - vec2<f32>(yuv.chromaOffset)) / yuv.chromaRange;
   let rgb = clamp(
@@ -129,5 +133,5 @@ fn main(@builtin(global_invocation_id) globalId: vec3<u32>) {
     vec3<f32>(1.0)
   );
   let linear = vec3<f32>(toLinear(rgb.r), toLinear(rgb.g), toLinear(rgb.b));
-  textureStore(picture, vec2<i32>(i32(x), i32(y)), vec4<f32>(linear, 1.0));
+  textureStore(picture, at, vec4<f32>(linear, 1.0));
 }
