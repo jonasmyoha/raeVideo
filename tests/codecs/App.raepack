@@ -3,7 +3,7 @@ pack App {
   version: 1
   defaultTarget: compiled
   rae: {
-    version: "0.4.382"
+    version: "0.4.387"
   }
   dependencies: {
     dep video: {
